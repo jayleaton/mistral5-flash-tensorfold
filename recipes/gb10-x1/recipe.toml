@@ -138,6 +138,8 @@ probe_min = 5
 
 [profile.default]
 topology = {}
+# Dynamic/paged FP8 MQA KV pool: 1 stream up to full 450K (460,800 tok = ~3.85 GiB),
+# or up to 16 concurrent shorter streams sharing the remaining unified-memory KV pool.
 context = 460800
 parallel = 16
 flags = { no-update-check = true, vision = true, prompt-cache-disk = "prompt-cache", mtp-depth = 3 }
