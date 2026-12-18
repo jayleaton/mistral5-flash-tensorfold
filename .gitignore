@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.venv/
+*.egg-info/
+
+# Local private hygiene patterns (never commit)
+.check-public.local
+.env
+config/*.env
+
+# Build, engine checkouts, weights, caches, and logs
+engine/
+prompt-cache/
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.log
+*.out
+*.pem
+*.key
+betterbench-*/
+bench-*/
+receipts/local-*
+
+# Local editor / OS metadata
+.DS_Store
+.vscode/
+.idea/
+.claude/

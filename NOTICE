@@ -1,0 +1,50 @@
+mistral5-flash-tensorfold
+Copyright 2026 Jay Leaton
+
+This repository's code, recipes, scripts, and documentation are licensed under
+the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+Third-Party Model and Software Notices
+================================================================================
+
+1. Mistral 5 Flash Preview Weights (mistralai/NemoChonk-Flash-422B-A24B-Preview)
+   Attribution notice: 2026 - Mistral
+   License: Mistral 5 Ecosystem Open-Weight License (modified MIT; see
+   MODEL_LICENSE.md).
+   Source: https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview
+   Note: Under Section 2 of MODEL_LICENSE.md, Model-as-a-Service (MaaS) hosting
+   or use by organizations with aggregate annual revenue exceeding 1 billion USD
+   requires a separate commercial license from Mistral. Internal testing,
+   evaluation, and benchmarking are exempt under Section 3.
+
+2. Mistral 5 Reference Implementation (mistral/Mistral5-NemoChonk-Preview)
+   License: Apache License, Version 2.0
+   Source: https://github.com/mistral/Mistral5-NemoChonk-Preview
+
+3. TensorFold Inference Engine
+   License: Apache License, Version 2.0
+   Source: https://github.com/ashhart/TensorFold
+   Includes architectural references from TensorFold PR #10229 (Apache-2.0,
+   Mistral 5 Nano standalone family, Tekken v15 tokenizer, GDP Householder,
+   wide-residual, clamped squared-ReLU, and MXFP4 MoE kernels).
+
+4. tensorfold-recipe-kit
+   License: Apache License, Version 2.0
+   Pinned externally via [kit] rev in recipe.toml (never vendored).
+
+5. ExLlamaV3 (EXL3 Trellis Quantization Format)
+   License: MIT License
+   Source: https://github.com/turboderp-org/exllamav3
+
+6. llama.cpp (Mistral 5 / NemoChonk Reference & Chat Template)
+   License: MIT License
+   Source: https://github.com/ggml-org/llama.cpp
+   References PR #35028 (NemoChonk architecture) and PR #35025 (GDP rollback
+   semantics).
+
+7. xgrammar (Optional Constrained-Decoding Addon)
+   License: Apache License, Version 2.0
+   Source: https://github.com/mlc-ai/xgrammar
+
+No AGPL-3.0-only software or code is included in or derived by this repository.

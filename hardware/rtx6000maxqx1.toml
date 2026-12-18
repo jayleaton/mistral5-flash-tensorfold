@@ -1,0 +1,42 @@
+# One RTX PRO 6000 Blackwell Max-Q (300 W TDP): one rank, no interconnect.
+# [roofline] is intentionally omitted until measured on the 300 W card via
+# `recipe roofline-probe` (never populate from spec sheets or 600 W workstation runs).
+[chip]
+arch = 120
+gpu = "sm_120"
+ranks = 1
+sku = "RTX PRO 6000 Blackwell Max-Q"
+memory_gib = 95.59
+unified = false
+
+[comm]
+transport = "none"
+multi_card_env = { NCCL_P2P_LEVEL = "SYS" }
+
+[memory]
+# Free VRAM floor on the card.
+floor_gib = 2.0
+gate_gib = "by-recipe"
+drop_caches = true
+
+[nvme]
+# Default NVMe prompt-state offload budget for 450K-context serving.
+path = "prompt-cache"
+capacity_gib = 128
+min_free_gib = 32
+daily_gib = 512
+ram_cache_gib = 32
+read_gbps = 2.5
+
+[thermal]
+pause_c = 84
+resume_c = 74
+hard_c = 89
+hard_hold_s = 30
+
+[power]
+# 300 W Max-Q board power cap; do not compare against 600 W Workstation/Server receipts.
+limit_w = 300
+
+[bench]
+note = "300 W Max-Q board limit; measure roofline via recipe roofline-probe and publish same-host ABBA only"

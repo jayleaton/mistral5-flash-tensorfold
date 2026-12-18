@@ -1,0 +1,4 @@
+# Quantized EXL3-tiered pack manifest checksums (mistral5_pack.json + shard files).
+# Populated post-Phase B after convert.py finish and packcheck.py pass with 0 errors.
+# Base model revision: mistralai/NemoChonk-Flash-422B-A24B-Preview@418b84aa0a1f4c912fe220f544f515a44b259389
+3221b7d58b504dac6e2761ea38259f5373edddf5edf35be4f7c6245cc1b7fc65  params.json
