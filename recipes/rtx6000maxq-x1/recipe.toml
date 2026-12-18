@@ -18,8 +18,8 @@ schema = 2
 [engine.cuda]
 repo = "https://github.com/ashhart/TensorFold.git"
 rev = "454e9fb76a06e76f90aaf66ec5c1cf4f38935535"
-tree = "7a617a2fcc5ce9943d33b85f61be2aee1ec059ff"
-series = []
+tree = "dea27f56ad92638a7656ff4fbd7c9a933c026790"
+series = ["patches"]
 
 [engine.cuda.build]
 vars = { NVCC = "/usr/local/cuda/bin/nvcc", GPU = "sm_120" }

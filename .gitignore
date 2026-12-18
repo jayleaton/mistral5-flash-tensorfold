@@ -12,8 +12,9 @@ __pycache__/
 .env
 config/*.env
 
-# Build, engine checkouts, weights, caches, and logs
-engine/
+# Build, engine checkouts, weights, caches, and logs (keep tracked engine/patches/)
+engine/*
+!engine/patches/
 prompt-cache/
 *.safetensors
 *.gguf
