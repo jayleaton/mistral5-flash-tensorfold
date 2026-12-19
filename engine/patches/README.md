@@ -1,7 +1,7 @@
 # TensorFold `mistral5` Engine Patch Series
 
 Applies cleanly on top of `ashhart/TensorFold` commit `454e9fb76a06e76f90aaf66ec5c1cf4f38935535`
-to produce the pinned git tree `dea27f56ad92638a7656ff4fbd7c9a933c026790`.
+to produce the pinned git tree `f993ae364469921679e802746ff906242cc668a1`.
 
 ## Series contents
 
@@ -16,5 +16,10 @@ to produce the pinned git tree `dea27f56ad92638a7656ff4fbd7c9a933c026790`.
    latent-1536 EXL3 grouped decode/prefill (`K2 ∈ {0, 2..12}`) and GDP-3 1-warp decode +
    Chunked WY TF32 Tensor-Core prefill kernels (`0 B stack / 0 B spill` on `sm_120`/`sm_121`),
    CUDA catalog registration in `zig/build/cuda_kernels.zig`, and C++20 host reference suite.
+4. `0004-mistral5-sm_120-slab-loader-SK-2-4-8-dense-grouped-S.patch` — Per-shard 256B-aligned
+   GPU slab loader (`~433` CUDA allocs, 450K+MTP3 in 90.65 GiB), `SK=2/4/8` EXL3 dense GEMV +
+   grouped fused W1 / `SK=4` W2 MoE decode, batched prefill + batched `M=D+1` greedy/sampled
+   MTP3 verify with `fillMtpCache`, 13-arg GDP rollback ABI fix, and named server CLI flags +
+   `/metrics` MTP acceptance telemetry.
 
 Both `recipes/rtx6000maxq-x1` and `recipes/gb10-x1` reference this directory via `patches -> ../../engine/patches` and `[engine.cuda].series = ["patches"]`.

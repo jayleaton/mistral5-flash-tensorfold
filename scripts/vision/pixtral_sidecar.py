@@ -435,13 +435,14 @@ def _build_torch_pixtral(cfg: PixtralConfig, device_str: str):
             return (x_f * inv).to(x.dtype) * self.weight
 
     def compute_2d_rope(n_vit_h: int, n_vit_w: int, head_dim: int, theta: float, device):
-        half = head_dim // 2
-        inv_freq = 1.0 / (theta ** (torch.arange(0, half, 2, device=device, dtype=torch.float32) / half))
+        base_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, device=device, dtype=torch.float32) / head_dim))
+        inv_freq_h = base_freq[0::2]
+        inv_freq_w = base_freq[1::2]
         y_pos = torch.arange(n_vit_h, device=device, dtype=torch.float32)
         x_pos = torch.arange(n_vit_w, device=device, dtype=torch.float32)
         grid_y, grid_x = torch.meshgrid(y_pos, x_pos, indexing="ij")
-        freqs_h = torch.outer(grid_y.reshape(-1), inv_freq)
-        freqs_w = torch.outer(grid_x.reshape(-1), inv_freq)
+        freqs_h = torch.outer(grid_y.reshape(-1), inv_freq_h)
+        freqs_w = torch.outer(grid_x.reshape(-1), inv_freq_w)
         freqs = torch.cat([freqs_h, freqs_w], dim=-1)
         return torch.cos(freqs), torch.sin(freqs)
 
@@ -546,9 +547,10 @@ def _build_torch_pixtral(cfg: PixtralConfig, device_str: str):
             if self.pre_mm_projector_norm is not None:
                 x = self.pre_mm_projector_norm(x)
             m = cfg.spatial_merge_size
+            # Mistral PatchMerger uses F.unfold on [B, C, H, W] -> channels-first (C, kh, kw) layout per merged patch.
             x = x.view(1, n_vit_h, n_vit_w, cfg.hidden_size)
             x = x.view(1, n_vit_h // m, m, n_vit_w // m, m, cfg.hidden_size)
-            x = x.permute(0, 1, 3, 2, 4, 5).contiguous().view(-1, cfg.merger_in_dim)
+            x = x.permute(0, 1, 3, 5, 2, 4).contiguous().view(-1, cfg.merger_in_dim)
             x = self.patch_merger.merging_layer(x)
             approx = "tanh" if cfg.projector_gelu_tanh_approximate else "none"
             x = self.vision_language_adapter.w_out(F.gelu(self.vision_language_adapter.w_in(x), approximate=approx))
