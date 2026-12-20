@@ -1,0 +1,240 @@
+{
+  "schema": 1,
+  "verdict": "PASS",
+  "mock": false,
+  "model": "mistral5-flash",
+  "checks": {
+    "tool_call": {
+      "check": "tool_call",
+      "passed": true,
+      "duration_s": 43.529,
+      "cases_passed": 10,
+      "cases_total": 10,
+      "matrix": {
+        "non_stream": {
+          "typed_single": {
+            "passed": true,
+            "calls": 1,
+            "failures": []
+          },
+          "multi_turn_roundtrip": {
+            "passed": true,
+            "failures": []
+          },
+          "parallel_roundtrip": {
+            "passed": true,
+            "parallel_calls": 2,
+            "failures": []
+          },
+          "multiline_patch": {
+            "passed": true,
+            "failures": []
+          },
+          "tool_choice_and_plain": {
+            "passed": true,
+            "failures": []
+          }
+        },
+        "stream": {
+          "typed_single": {
+            "passed": true,
+            "calls": 1,
+            "failures": []
+          },
+          "multi_turn_roundtrip": {
+            "passed": true,
+            "failures": []
+          },
+          "parallel_roundtrip": {
+            "passed": true,
+            "parallel_calls": 2,
+            "failures": []
+          },
+          "multiline_patch": {
+            "passed": true,
+            "failures": []
+          },
+          "tool_choice_and_plain": {
+            "passed": true,
+            "failures": []
+          }
+        }
+      },
+      "opencode": {
+        "ran": false,
+        "status": "skipped",
+        "tasks": [],
+        "failures": []
+      },
+      "failures": [],
+      "warnings": []
+    },
+    "prefix_cache": {
+      "check": "prefix_cache",
+      "passed": true,
+      "duration_s": 29.25,
+      "prefix_tokens_target": 6144,
+      "extension_tokens_target": 200,
+      "turns": {
+        "turn1": {
+          "ok": true,
+          "prompt_tokens": 37378,
+          "cached_tokens": 0,
+          "ttft_s": 22.4544,
+          "wall_s": 23.7254
+        },
+        "turn2": {
+          "ok": true,
+          "prompt_tokens": 38686,
+          "cached_tokens": 37378,
+          "ttft_s": 1.3645,
+          "wall_s": 2.5333
+        },
+        "turn3": {
+          "ok": true,
+          "prompt_tokens": 39991,
+          "cached_tokens": 38686,
+          "ttft_s": 1.1756,
+          "wall_s": 2.4647
+        }
+      },
+      "side_request": {
+        "ok": true,
+        "prompt_tokens": 30,
+        "cached_tokens": 0,
+        "ttft_s": 0.2392,
+        "wall_s": 0.3322
+      },
+      "ratios": {
+        "turn2_vs_turn1_ttft": 0.0608,
+        "turn3_vs_turn1_ttft": 0.0524
+      },
+      "metrics_delta": {
+        "prefix_cache_hits": 2.0,
+        "prefix_cached_tokens": 76064.0
+      },
+      "failures": [],
+      "warnings": []
+    },
+    "prefill_utilization": {
+      "check": "prefill_utilization",
+      "passed": true,
+      "duration_s": 167.399,
+      "depths": [
+        {
+          "depth": 2048,
+          "ok": true,
+          "prompt_tokens": 10316,
+          "cached_tokens": 0,
+          "ttft_s": 6.2374,
+          "prefill_tps": 1653.89,
+          "telemetry": {
+            "sample_count": 67,
+            "power_w_mean": 253.18,
+            "power_w_peak": 276.78,
+            "power_limit_w": 275.0,
+            "tdp_pct_mean": 92.06,
+            "tdp_pct_peak": 100.65,
+            "util_pct_mean": 90.75,
+            "util_pct_peak": 100.0,
+            "vram_used_mib_peak": 93532.0,
+            "vram_total_mib": 97887.0,
+            "sm_clock_mhz_mean": 1884.6
+          }
+        },
+        {
+          "depth": 8192,
+          "ok": true,
+          "prompt_tokens": 41190,
+          "cached_tokens": 0,
+          "ttft_s": 24.8295,
+          "prefill_tps": 1658.91,
+          "telemetry": {
+            "sample_count": 254,
+            "power_w_mean": 270.84,
+            "power_w_peak": 282.03,
+            "power_limit_w": 275.0,
+            "tdp_pct_mean": 98.49,
+            "tdp_pct_peak": 102.56,
+            "util_pct_mean": 98.37,
+            "util_pct_peak": 100.0,
+            "vram_used_mib_peak": 93532.0,
+            "vram_total_mib": 97887.0,
+            "sm_clock_mhz_mean": 1849.1
+          }
+        },
+        {
+          "depth": 16384,
+          "ok": true,
+          "prompt_tokens": 82355,
+          "cached_tokens": 0,
+          "ttft_s": 51.1063,
+          "prefill_tps": 1611.44,
+          "telemetry": {
+            "sample_count": 520,
+            "power_w_mean": 266.34,
+            "power_w_peak": 281.83,
+            "power_limit_w": 275.0,
+            "tdp_pct_mean": 96.85,
+            "tdp_pct_peak": 102.48,
+            "util_pct_mean": 95.25,
+            "util_pct_peak": 100.0,
+            "vram_used_mib_peak": 93532.0,
+            "vram_total_mib": 97887.0,
+            "sm_clock_mhz_mean": 1850.0
+          }
+        },
+        {
+          "depth": 32768,
+          "ok": true,
+          "prompt_tokens": 127819,
+          "cached_tokens": 0,
+          "ttft_s": 81.4995,
+          "prefill_tps": 1568.34,
+          "telemetry": {
+            "sample_count": 830,
+            "power_w_mean": 263.76,
+            "power_w_peak": 281.77,
+            "power_limit_w": 275.0,
+            "tdp_pct_mean": 95.91,
+            "tdp_pct_peak": 102.46,
+            "util_pct_mean": 92.79,
+            "util_pct_peak": 100.0,
+            "vram_used_mib_peak": 93532.0,
+            "vram_total_mib": 97887.0,
+            "sm_clock_mhz_mean": 1863.5
+          }
+        }
+      ],
+      "drop_ratio": 1.055,
+      "telemetry_summary": {
+        "sample_count": 1671,
+        "power_w_mean": 265.21,
+        "power_w_peak": 282.03,
+        "power_limit_w": 275.0,
+        "tdp_pct_mean": 96.44,
+        "tdp_pct_peak": 102.56,
+        "util_pct_mean": 94.32,
+        "util_pct_peak": 100.0,
+        "vram_used_mib_peak": 93532.0,
+        "vram_total_mib": 97887.0,
+        "sm_clock_mhz_mean": 1857.9
+      },
+      "mtp_acceptance": {
+        "acceptance_rate": 0.4868,
+        "accepted": 37.0,
+        "drafted": 76.0,
+        "metrics_delta": {
+          "mtp_accept_rate": -0.0029,
+          "mtp_accepted": 37.0,
+          "mtp_depth": 0.0,
+          "mtp_mean_accept": -0.0093,
+          "mtp_proposed": 76.0,
+          "mtp_rounds": 26.0
+        }
+      },
+      "failures": [],
+      "warnings": []
+    }
+  }
+}

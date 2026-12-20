@@ -19,7 +19,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
 
 SELF="scripts/check-public.sh"
 LOCAL_LIST=".check-public.local"
-ALLOWED_AUTHORS="${ALLOWED_AUTHORS:-contact@buildthings.co 58495321+jayleaton@users.noreply.github.com}"
+ALLOWED_AUTHORS="${ALLOWED_AUTHORS:-58495321+jayleaton@users.noreply.github.com}"
 
 PATTERNS=(
     'private IPv4 192.168/16|\b192\.168\.[0-9]{1,3}\.[0-9]{1,3}\b|'
@@ -34,7 +34,7 @@ PATTERNS=(
     'home directories|/home/[a-z0-9_-]+/|'
     'root home paths|(^|[^a-z0-9_.-])/root/|'
     'private hostnames|\b(dgx-?[0-9]{1,2}|node0[0-9]|dev-box)\b|'
-    'private workspace paths|spark-work/|\.cache/tf[0-9]+-port|~/ai/|\.prod-stack|'
+    'private workspace paths|spark-work/|\.cache/tf[0-9]+-port|[~]/ai/|\.prod-stack|'
     'agent tooling|\bt3[-_ ]?(code|gateway|agent)|agent-storage|claude[ -]code|'
     'GPU / board identifiers|\bGPU-[0-9a-f]{8}-[0-9a-f]{4}|\bMIG-[0-9a-f]{8}|'
 )

@@ -98,7 +98,7 @@ class BetterBenchAndHygieneTest(unittest.TestCase):
     def test_check_secrets_masks_findings_and_allows_placeholders(self) -> None:
         sample = '\n'.join(
             [
-                'api_key = "<placeholder>"',
+                'api_key = "' + '<placeholder>' + '"',
                 'token = "hf_' + 'Z' * 32 + '"',
             ]
         )

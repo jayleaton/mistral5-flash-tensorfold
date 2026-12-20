@@ -57,9 +57,10 @@ divisible_by = { q_heads = "tp", gdn_value_heads = "tp", gdn_key_heads = "tp", e
 replicate = ["kv_heads"]
 
 [model.roofline]
-# Analytical estimates (ESTIMATE): 2 * 22.8B active GEMM FLOPs/tok; unified ~2.05 bpw EXL3 + Q6/Q8 trunk + MTP3.
+# Verified unified pack (m5-rtx6000-86g-v1): 85.9559 GiB 100% GPU-resident (1.7475 bpw active / 1.4854 bpw
+# all-experts EXL3 + 15.26 GiB Q6/Q8 trunk + MTP3); 2 * 22.8B active GEMM FLOPs/tok, 14.37 GB/tok active read.
 prefill_bf16_gflops_per_tok = 45.6
-decode_active_bytes_gb = 14.42
+decode_active_bytes_gb = 14.37
 
 [model.roofline.families.gdp_proj]
 label = "GDP-3 linear-attn projections (40L)"

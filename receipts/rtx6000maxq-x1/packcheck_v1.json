@@ -1,0 +1,12 @@
+{
+  "pack": "m5-rtx6000-86g-v1",
+  "world": 1,
+  "gpu_resident_gib": 85.9559,
+  "vision_shard_gib": 3.1612,
+  "exl3_groups": 32732,
+  "source_total": 77432,
+  "source_covered": 77432,
+  "pruned_experts_total": 2765,
+  "errors": [],
+  "warnings": []
+}

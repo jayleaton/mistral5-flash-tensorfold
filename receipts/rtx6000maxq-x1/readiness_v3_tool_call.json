@@ -1,0 +1,65 @@
+{
+  "check": "tool_call",
+  "passed": true,
+  "duration_s": 45.122,
+  "cases_passed": 10,
+  "cases_total": 10,
+  "matrix": {
+    "non_stream": {
+      "typed_single": {
+        "passed": true,
+        "calls": 1,
+        "failures": []
+      },
+      "multi_turn_roundtrip": {
+        "passed": true,
+        "failures": []
+      },
+      "parallel_roundtrip": {
+        "passed": true,
+        "parallel_calls": 2,
+        "failures": []
+      },
+      "multiline_patch": {
+        "passed": true,
+        "failures": []
+      },
+      "tool_choice_and_plain": {
+        "passed": true,
+        "failures": []
+      }
+    },
+    "stream": {
+      "typed_single": {
+        "passed": true,
+        "calls": 1,
+        "failures": []
+      },
+      "multi_turn_roundtrip": {
+        "passed": true,
+        "failures": []
+      },
+      "parallel_roundtrip": {
+        "passed": true,
+        "parallel_calls": 2,
+        "failures": []
+      },
+      "multiline_patch": {
+        "passed": true,
+        "failures": []
+      },
+      "tool_choice_and_plain": {
+        "passed": true,
+        "failures": []
+      }
+    }
+  },
+  "opencode": {
+    "ran": false,
+    "status": "skipped",
+    "tasks": [],
+    "failures": []
+  },
+  "failures": [],
+  "warnings": []
+}

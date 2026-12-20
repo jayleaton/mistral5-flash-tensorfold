@@ -1,0 +1,43 @@
+{
+  "check": "multimodal_coherence_and_invalidation",
+  "passed": true,
+  "nonce": "86cc7d920e5ecadd",
+  "turns": {
+    "turn1_text": {
+      "ok": true,
+      "prompt_tokens": 9154,
+      "cached_tokens": 0,
+      "completion_tokens": 151,
+      "ttft_s": 5.4991,
+      "wall_s": 8.2298,
+      "content": "I acknowledge receipt."
+    },
+    "turn2_red_image": {
+      "ok": true,
+      "prompt_tokens": 9208,
+      "cached_tokens": 9154,
+      "completion_tokens": 50,
+      "ttft_s": 0.3367,
+      "wall_s": 1.5368,
+      "content": "The dominant color is red."
+    },
+    "turn3_followup": {
+      "ok": true,
+      "prompt_tokens": 9240,
+      "cached_tokens": 9208,
+      "completion_tokens": 29,
+      "ttft_s": 0.3219,
+      "wall_s": 0.9751,
+      "content": "Red."
+    },
+    "turn4_green_image": {
+      "ok": true,
+      "prompt_tokens": 9208,
+      "cached_tokens": 9154,
+      "completion_tokens": 50,
+      "ttft_s": 0.3295,
+      "wall_s": 1.4053,
+      "content": "The dominant color is green."
+    }
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "check": "prefix_cache",
+  "passed": true,
+  "duration_s": 29.189,
+  "prefix_tokens_target": 6144,
+  "extension_tokens_target": 200,
+  "turns": {
+    "turn1": {
+      "ok": true,
+      "prompt_tokens": 37379,
+      "cached_tokens": 0,
+      "ttft_s": 22.7613,
+      "wall_s": 23.9123
+    },
+    "turn2": {
+      "ok": true,
+      "prompt_tokens": 38687,
+      "cached_tokens": 37379,
+      "ttft_s": 1.3328,
+      "wall_s": 2.4231
+    },
+    "turn3": {
+      "ok": true,
+      "prompt_tokens": 39992,
+      "cached_tokens": 38687,
+      "ttft_s": 1.1104,
+      "wall_s": 2.3276
+    }
+  },
+  "side_request": {
+    "ok": true,
+    "prompt_tokens": 31,
+    "cached_tokens": 0,
+    "ttft_s": 0.2704,
+    "wall_s": 0.3637
+  },
+  "ratios": {
+    "turn2_vs_turn1_ttft": 0.0586,
+    "turn3_vs_turn1_ttft": 0.0488
+  },
+  "metrics_delta": {
+    "prefix_cache_hits": 2.0,
+    "prefix_cached_tokens": 76066.0
+  },
+  "failures": [],
+  "warnings": []
+}

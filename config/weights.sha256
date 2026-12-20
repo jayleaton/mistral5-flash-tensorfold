@@ -1,6 +1,7 @@
 # Base checkpoint: mistralai/NemoChonk-Flash-422B-A24B-Preview
 # Revision: 418b84aa0a1f4c912fe220f544f515a44b259389
 #
-# Verified metadata hash (base HF checkpoint); quantized EXL3-tiered weight shard
-# SHA-256 entries populate after Phase B quantization and packcheck.py verification.
+# Verified base tokenizer & model-config checksums. Full quantized EXL3-tiered pack
+# checksums (46 verified files) live in config/pack.sha256.
 3221b7d58b504dac6e2761ea38259f5373edddf5edf35be4f7c6245cc1b7fc65  params.json
+27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c  tekken.json

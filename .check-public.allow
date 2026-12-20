@@ -1,0 +1,3 @@
+# Documented non-secret lines allowed by `recipe publish-check`.
+# Patch filename contains `SK-2-4-8-dense-grouped-S` (Split-K kernel config), not an API key.
+^engine/patches/README\.md:[0-9]+:.*0004-mistral5-sm_120-slab-loader-SK-2-4-8-dense-grouped-S\.patch

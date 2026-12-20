@@ -1,0 +1,101 @@
+{
+  "hardware": "1x NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition (sm_120, 95.59 GiB VRAM, 275 W cap)",
+  "model": "mistral5-flash",
+  "context": 460800,
+  "mtp_depth": 3,
+  "exact_depth_prefill_sweep": [
+    {
+      "target_tokens": 2048,
+      "prompt_tokens": 2659,
+      "cached_tokens": 0,
+      "ttft_s": 1.6662,
+      "prefill_tps": 1595.88,
+      "telemetry": {
+        "samples": 20,
+        "power_w_mean": 193.99,
+        "power_w_peak": 275.48,
+        "tdp_pct_mean": 70.54,
+        "tdp_pct_peak": 100.17,
+        "util_pct_mean": 70.0,
+        "vram_used_mib_peak": 93532.0
+      }
+    },
+    {
+      "target_tokens": 8192,
+      "prompt_tokens": 10572,
+      "cached_tokens": 0,
+      "ttft_s": 6.2206,
+      "prefill_tps": 1699.52,
+      "telemetry": {
+        "samples": 66,
+        "power_w_mean": 268.12,
+        "power_w_peak": 279.97,
+        "tdp_pct_mean": 97.5,
+        "tdp_pct_peak": 101.81,
+        "util_pct_mean": 92.5,
+        "vram_used_mib_peak": 93532.0
+      }
+    },
+    {
+      "target_tokens": 16384,
+      "prompt_tokens": 21126,
+      "cached_tokens": 0,
+      "ttft_s": 12.1701,
+      "prefill_tps": 1735.9,
+      "telemetry": {
+        "samples": 126,
+        "power_w_mean": 270.56,
+        "power_w_peak": 279.39,
+        "tdp_pct_mean": 98.39,
+        "tdp_pct_peak": 101.6,
+        "util_pct_mean": 99.48,
+        "vram_used_mib_peak": 93532.0
+      }
+    },
+    {
+      "target_tokens": 32768,
+      "prompt_tokens": 42226,
+      "cached_tokens": 0,
+      "ttft_s": 24.7302,
+      "prefill_tps": 1707.46,
+      "telemetry": {
+        "samples": 254,
+        "power_w_mean": 268.16,
+        "power_w_peak": 281.38,
+        "tdp_pct_mean": 97.51,
+        "tdp_pct_peak": 102.32,
+        "util_pct_mean": 96.65,
+        "vram_used_mib_peak": 93532.0
+      }
+    }
+  ],
+  "greedy_parity_v2": {
+    "prompt_tokens": 7727,
+    "cold_cached_tokens": 0,
+    "cold_ttft_s": 4.5305,
+    "warm_gpu_cached_tokens": 7727,
+    "warm_gpu_ttft_s": 0.3476,
+    "warm_host_cached_tokens": 7727,
+    "warm_host_ttft_s": 0.2216,
+    "exact_content_parity_gpu": true,
+    "exact_content_parity_host": true,
+    "cold_content": "delta anchor harbor ember beacon DONE",
+    "warm_gpu_content": "delta anchor harbor ember beacon DONE",
+    "warm_host_content": "delta anchor harbor ember beacon DONE"
+  },
+  "metrics_final": {
+    "model": "mistral5-flash",
+    "max_seq": 460800,
+    "mtp_depth": 3,
+    "requests": 36,
+    "prompt_tokens": 479525,
+    "completion_tokens": 3494,
+    "prefix_cache_hits": 7,
+    "prefix_cached_tokens": 84235,
+    "mtp_rounds": 1243,
+    "mtp_proposed": 3696,
+    "mtp_accepted": 2266,
+    "mtp_accept_rate": 0.6131,
+    "mtp_mean_accept": 1.823
+  }
+}

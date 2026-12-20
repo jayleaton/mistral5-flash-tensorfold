@@ -1,0 +1,42 @@
+{
+  "check": "multimodal_prefix_cache",
+  "passed": true,
+  "duration_s": 29.135,
+  "prefix_tokens_target": 6144,
+  "turns": {
+    "turn1_text": {
+      "ok": true,
+      "prompt_tokens": 37375,
+      "cached_tokens": 0,
+      "ttft_s": 22.5171,
+      "wall_s": 23.3952
+    },
+    "turn2_image": {
+      "ok": true,
+      "prompt_tokens": 37408,
+      "cached_tokens": 37375,
+      "ttft_s": 0.3916,
+      "wall_s": 1.9305
+    },
+    "turn3_followup": {
+      "ok": true,
+      "prompt_tokens": 38638,
+      "cached_tokens": 37408,
+      "ttft_s": 1.0647,
+      "wall_s": 2.1703
+    },
+    "turn4_diff_image": {
+      "ok": true,
+      "prompt_tokens": 37408,
+      "cached_tokens": 37375,
+      "ttft_s": 0.3889,
+      "wall_s": 1.6364
+    }
+  },
+  "ratios": {
+    "turn2_image_vs_turn1_ttft": 0.0174,
+    "turn3_followup_vs_turn1_ttft": 0.0473
+  },
+  "failures": [],
+  "warnings": []
+}
