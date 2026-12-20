@@ -1,6 +1,6 @@
 # Mistral 5 Flash 422B-A24B — 1x RTX PRO 6000 Blackwell Max-Q
 
-Kit-v2 (`schema = 2`) recipe for serving `mistralai/NemoChonk-Flash-422B-A24B-Preview` (`exl3-tiered`, `85.9559 GiB` 100% VRAM-resident pack, `460,800`-token 450K context per stream, NVMe/RAM prompt cache, native MTP3, on-demand Pixtral vision sidecar) on **1x RTX PRO 6000 Blackwell Max-Q** (`sm_120`, 95.59 GiB VRAM, 300 W TDP).
+Kit-v2 (`schema = 2`) recipe for serving [`jayleaton/NemoChonk-Flash-422B-A24B-EXL3-TensorFold`](https://huggingface.co/jayleaton/NemoChonk-Flash-422B-A24B-EXL3-TensorFold) (unified `exl3-tiered` quantization of `mistralai/NemoChonk-Flash-422B-A24B-Preview`, `85.9559 GiB` 100% VRAM-resident pack, `460,800`-token 450K context per stream, NVMe/RAM prompt cache, native MTP3, on-demand Pixtral vision sidecar) on **1x RTX PRO 6000 Blackwell Max-Q** (`sm_120`, 95.59 GiB VRAM, 300 W TDP).
 
 ## Results
 

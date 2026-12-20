@@ -1,6 +1,6 @@
 # Mistral 5 Flash 422B-A24B — 1x NVIDIA DGX Spark GB10
 
-Kit-v2 (`schema = 2`) recipe for serving `mistralai/NemoChonk-Flash-422B-A24B-Preview` (`exl3-tiered`, `85.9559 GiB` unified pack, `460,800`-token 450K context per stream, NVMe/RAM prompt cache, native MTP3, on-demand Pixtral vision sidecar) on **1x NVIDIA DGX Spark GB10** (`sm_121`, 121.0 GiB unified LPDDR5X).
+Kit-v2 (`schema = 2`) recipe for serving [`jayleaton/NemoChonk-Flash-422B-A24B-EXL3-TensorFold`](https://huggingface.co/jayleaton/NemoChonk-Flash-422B-A24B-EXL3-TensorFold) (unified `exl3-tiered` quantization of `mistralai/NemoChonk-Flash-422B-A24B-Preview`, `85.9559 GiB` unified pack, `460,800`-token 450K context per stream, NVMe/RAM prompt cache, native MTP3, on-demand Pixtral vision sidecar) on **1x NVIDIA DGX Spark GB10** (`sm_121`, 121.0 GiB unified LPDDR5X).
 
 > **Status:** Shares the **MEASURED** `m5-rtx6000-86g-v1` quantization pack (`85.9559 GiB` GPU-resident + `3.1612 GiB` BF16 `vision.safetensors`, zero reconversion, `35.0 GiB` unified headroom). All GB10 (`sm_121`) throughput and latency numbers below are **ESTIMATE** (unverified on GB10 hardware yet).
 

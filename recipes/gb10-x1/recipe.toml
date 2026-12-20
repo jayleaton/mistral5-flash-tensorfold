@@ -3,7 +3,9 @@
 
 [recipe]
 name = "mistral5-flash-gb10-x1"
-model = "mistralai/NemoChonk-Flash-422B-A24B-Preview"
+# Published unified EXL3-tiered pack: https://huggingface.co/jayleaton/NemoChonk-Flash-422B-A24B-EXL3-TensorFold
+# Derived from base checkpoint mistralai/NemoChonk-Flash-422B-A24B-Preview@418b84aa0a1f4c912fe220f544f515a44b259389
+model = "jayleaton/NemoChonk-Flash-422B-A24B-EXL3-TensorFold"
 model_type = "mistral5"
 format = "exl3-tiered"
 ships = ["default"]
@@ -98,8 +100,10 @@ precision = "fp8"
 bound = "dram"
 
 [weights]
-rev = "418b84aa0a1f4c912fe220f544f515a44b259389"
-sha256 = "config/weights.sha256"
+# Live Hugging Face revision of jayleaton/NemoChonk-Flash-422B-A24B-EXL3-TensorFold
+# (https://huggingface.co/jayleaton/NemoChonk-Flash-422B-A24B-EXL3-TensorFold)
+rev = "a7e493922a446aff79e747df55be4edbe2600685"
+sha256 = "config/pack.sha256"
 
 [hardware]
 profile = "gb10x1"

@@ -1,8 +1,9 @@
 # Mistral 5 Flash 422B-A24B on TensorFold
 
 Standalone `tensorfold-recipe-kit` (schema 2) recipe repository for serving
-[`mistralai/NemoChonk-Flash-422B-A24B-Preview`](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview)
-(Mistral 5 Flash Preview, 422.2B total / 22.8B active GEMM parameters) on two single-device Blackwell targets:
+[`jayleaton/NemoChonk-Flash-422B-A24B-EXL3-TensorFold`](https://huggingface.co/jayleaton/NemoChonk-Flash-422B-A24B-EXL3-TensorFold)
+— our unified `exl3-tiered` quantization of [`mistralai/NemoChonk-Flash-422B-A24B-Preview`](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview)
+(Mistral 5 Flash Preview, 422.2B total / 22.8B active GEMM parameters) — on two single-device Blackwell targets:
 
 - **1x RTX PRO 6000 Blackwell Max-Q / Workstation** (`recipes/rtx6000maxq-x1`, `sm_120`, 95.59 GiB VRAM, 300 W Max-Q / 275–600 W SKUs) — **MEASURED**
 - **1x NVIDIA DGX Spark GB10** (`recipes/gb10-x1`, `sm_121`, 121.0 GiB unified LPDDR5X) — **ESTIMATE** (unverified on hardware yet)
@@ -30,6 +31,7 @@ _No signed kit `recipe results` receipts yet; see measured `sm_120` release rece
 
 | Check | Measured Result |
 |---|---|
+| Published Hugging Face pack | [`jayleaton/NemoChonk-Flash-422B-A24B-EXL3-TensorFold`](https://huggingface.co/jayleaton/NemoChonk-Flash-422B-A24B-EXL3-TensorFold) (`rev a7e49392`, `52` files, `89.16 GiB`) |
 | Source checkpoint | `mistralai/NemoChonk-Flash-422B-A24B-Preview` (`240.53 GiB` native MXFP4+BF16) |
 | GPU-resident pack size (`<= 86.000 GiB` cap) | **`85.9559 GiB`** (`15.26 GiB` trunk + `70.69 GiB` routed experts) |
 | Lossless vision sidecar (`vision.safetensors`) | **`3.1612 GiB`** BF16 on disk (**`0.00 GiB`** steady GPU VRAM) |
@@ -77,6 +79,13 @@ Evaluated across all 52 decoder blocks + Q6 `lm_head` + `Q8_row` embeddings agai
 - [bench/run_readiness.sh](bench/run_readiness.sh), [bench/opencode_tool_tests.py](bench/opencode_tool_tests.py) — Default live readiness checks (`tool_call`, `prefix_cache`, `prefill_utilization`).
 - [scripts/check-public.sh](scripts/check-public.sh), [scripts/check_secrets.py](scripts/check_secrets.py), [scripts/safe_exec.py](scripts/safe_exec.py) — Public hygiene and secret scanner.
 - [docs/METHOD.md](docs/METHOD.md), [docs/GAP.md](docs/GAP.md), [docs/FIELD.md](docs/FIELD.md), [docs/LICENSING.md](docs/LICENSING.md), [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md), [docs/VISION.md](docs/VISION.md) — Compression methodology, field scan, engine status, licensing, and vision protocol documentation.
+
+## Download Weights
+
+```sh
+hf download jayleaton/NemoChonk-Flash-422B-A24B-EXL3-TensorFold --local-dir ./m5_pack_v1
+(cd ./m5_pack_v1 && sha256sum -c SHA256SUMS)
+```
 
 ## Quick Verification (CPU-Only)
 
