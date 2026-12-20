@@ -16,7 +16,7 @@ from tensorfold_testkit.gates import hashes
 REPO_ROOT = Path(__file__).resolve().parents[1]
 KIT_REV = "e5a9f1447139b2e7c7671aaa6dc2e7d7b205ec7c"
 ENGINE_REV = "454e9fb76a06e76f90aaf66ec5c1cf4f38935535"
-ENGINE_TREE = "06942c1b1ef40b0be9783e01b4501d4d72035a32"
+ENGINE_TREE = "66fe2badd6176f433cf6e43dc211d0fc23f581bf"
 WEIGHTS_REV = "418b84aa0a1f4c912fe220f544f515a44b259389"
 
 
@@ -50,7 +50,7 @@ class HardwareAndRecipesTest(unittest.TestCase):
         self.assertEqual(recipe.ships, ("default",))
         self.assertEqual(recipe.engines["cuda"].rev, ENGINE_REV)
         self.assertEqual(recipe.engines["cuda"].tree, ENGINE_TREE)
-        self.assertEqual(len(engine.patches(recipe.root, recipe.engines["cuda"].series)), 8)
+        self.assertEqual(len(engine.patches(recipe.root, recipe.engines["cuda"].series)), 9)
         self.assertEqual(recipe.data["weights"]["rev"], WEIGHTS_REV)
         self.assertEqual(recipe.model_exacts.modalities, ("text", "image"))
 

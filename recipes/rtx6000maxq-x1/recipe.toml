@@ -18,7 +18,7 @@ schema = 2
 [engine.cuda]
 repo = "https://github.com/ashhart/TensorFold.git"
 rev = "454e9fb76a06e76f90aaf66ec5c1cf4f38935535"
-tree = "06942c1b1ef40b0be9783e01b4501d4d72035a32"
+tree = "66fe2badd6176f433cf6e43dc211d0fc23f581bf"
 series = ["patches"]
 
 [engine.cuda.build]
