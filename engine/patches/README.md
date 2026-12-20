@@ -1,7 +1,7 @@
 # TensorFold `mistral5` Engine Patch Series
 
 Applies cleanly on top of `ashhart/TensorFold` commit `454e9fb76a06e76f90aaf66ec5c1cf4f38935535`
-to produce the pinned git tree `5539b3d7eaa7f31e9eb6a244c7bdffa3050e1066`.
+to produce the pinned git tree `06942c1b1ef40b0be9783e01b4501d4d72035a32`.
 
 ## Series contents
 
@@ -34,5 +34,9 @@ to produce the pinned git tree `5539b3d7eaa7f31e9eb6a244c7bdffa3050e1066`.
 7. `0007-mistral5-exact-replay-prefix-cache-hit-cached_tokens.patch` — Exact-length prompt
    replay prefix cache hits via `last_norm_hidden` (zero prefill layers), OpenAI-standard
    `usage.prompt_tokens_details.cached_tokens`, and LRU `prompt_end` retention under cache pressure.
+8. `0008-mistral5-multimodal-image-hashed-prefix-cache-and-de.patch` — Multimodal prefix-cache
+   lookup/restore and post-image checkpointing keyed by per-image BF16 embedding hashes (invalidating
+   safely on different images at the same token position), plus decode boundary (`[/THINK]` /
+   `[TOOL_CALLS]`) and periodic checkpoints for tool-call turn prefix reuse.
 
 Both `recipes/rtx6000maxq-x1` and `recipes/gb10-x1` reference this directory via `patches -> ../../engine/patches` and `[engine.cuda].series = ["patches"]`.

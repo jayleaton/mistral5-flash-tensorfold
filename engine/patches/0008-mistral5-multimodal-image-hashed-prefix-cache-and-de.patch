@@ -1,0 +1,856 @@
+From 3185bf8b0947321a093001f16cb36e8fb3c25908 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 14:16:20 +0700
+Subject: [PATCH 8/8] mistral5: multimodal image-hashed prefix cache and decode
+ boundary checkpoints
+
+---
+ zig/src/families/mistral5/cuda_engine.zig     |   3 +-
+ zig/src/families/mistral5/cuda_prefix_io.zig  |  12 +-
+ zig/src/families/mistral5/prefix_cache.zig    |  91 ++++++++--
+ .../families/mistral5/prefix_cache_test.zig   | 135 ++++++++++++++
+ zig/src/families/mistral5/server.zig          | 164 +++++++++---------
+ zig/src/families/mistral5/server_chat.zig     |  35 +++-
+ zig/src/families/mistral5/vision.zig          |  60 +++++++
+ 7 files changed, 402 insertions(+), 98 deletions(-)
+
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index c9bdbe10..2403a60d 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -502,10 +502,11 @@ pub const Engine = struct {
+         layout: prefix_cache.Layout,
+         slot: usize,
+         tokens: []const u32,
++        image_spans: []const prefix_cache.ImageSpan,
+         mtp_kv_len: u32,
+         kind: prefix_cache.SnapshotKind,
+     ) !prefix_cache.PrefixSnapshot {
+-        return prefix_io.saveSnapshot(self, a, layout, slot, tokens, mtp_kv_len, kind);
++        return prefix_io.saveSnapshot(self, a, layout, slot, tokens, image_spans, mtp_kv_len, kind);
+     }
+ 
+     pub fn restorePrefixSnapshot(
+diff --git a/zig/src/families/mistral5/cuda_prefix_io.zig b/zig/src/families/mistral5/cuda_prefix_io.zig
+index b1b66d78..60faf56d 100644
+--- a/zig/src/families/mistral5/cuda_prefix_io.zig
++++ b/zig/src/families/mistral5/cuda_prefix_io.zig
+@@ -52,6 +52,7 @@ pub fn saveSnapshot(
+     layout: prefix_cache.Layout,
+     slot: usize,
+     tokens: []const u32,
++    image_spans: []const prefix_cache.ImageSpan,
+     mtp_kv_len: u32,
+     kind: prefix_cache.SnapshotKind,
+ ) !prefix_cache.PrefixSnapshot {
+@@ -59,6 +60,13 @@ pub fn saveSnapshot(
+     const tok_copy = try a.dupe(u32, tokens);
+     errdefer a.free(tok_copy);
+ 
++    const prefix_spans = prefix_cache.spansWithinPrefix(image_spans, tokens.len);
++    const spans_copy: []prefix_cache.ImageSpan = if (prefix_spans.len > 0)
++        try a.dupe(prefix_cache.ImageSpan, prefix_spans)
++    else
++        &.{};
++    errdefer if (spans_copy.len > 0) a.free(spans_copy);
++
+     const gdp_blob = try a.alloc(u8, layout.gdp_total_bytes);
+     errdefer a.free(gdp_blob);
+ 
+@@ -93,6 +101,7 @@ pub fn saveSnapshot(
+ 
+     return .{
+         .tokens = tok_copy,
++        .image_spans = spans_copy,
+         .gdp_blob = gdp_blob,
+         .mqa_kv_blob = mqa_kv_blob,
+         .last_norm_hidden = last_norm,
+@@ -102,8 +111,7 @@ pub fn saveSnapshot(
+     };
+ }
+ 
+-/// Restores GDP-3 state (and MQA/MTP KV when GPU KV was clobbered), then either bridges MTP KV for
+-/// `next_token_for_mtp` (prefix extension) or restores `last_norm_hidden` into `norm_buf` (exact prompt replay).
++/// Restores GDP-3 state (and MQA/MTP KV when clobbered), then bridges MTP KV or restores `last_norm_hidden`.
+ pub fn restoreSnapshot(
+     eng: anytype,
+     layout: prefix_cache.Layout,
+diff --git a/zig/src/families/mistral5/prefix_cache.zig b/zig/src/families/mistral5/prefix_cache.zig
+index da27abf3..38302c74 100644
+--- a/zig/src/families/mistral5/prefix_cache.zig
++++ b/zig/src/families/mistral5/prefix_cache.zig
+@@ -5,10 +5,42 @@ const Allocator = std.mem.Allocator;
+ 
+ pub const SnapshotKind = enum {
+     periodic,
++    think_end,
+     prompt_end,
+     gen_end,
+ };
+ 
++pub const ImageSpan = struct {
++    start_pos: u32,
++    end_pos: u32,
++    hash: u64,
++};
++
++pub fn spansWithinPrefix(spans: []const ImageSpan, prefix_len: usize) []const ImageSpan {
++    var n: usize = 0;
++    while (n < spans.len and spans[n].start_pos < prefix_len) : (n += 1) {}
++    return spans[0..n];
++}
++
++pub fn isInsideImageSpan(spans: []const ImageSpan, pos: usize) bool {
++    for (spans) |sp| {
++        if (pos > sp.start_pos and pos < sp.end_pos) return true;
++    }
++    return false;
++}
++
++pub fn spansEqual(a: []const ImageSpan, b: []const ImageSpan) bool {
++    if (a.len != b.len) return false;
++    for (a, b) |sa, sb| {
++        if (sa.start_pos != sb.start_pos or sa.end_pos != sb.end_pos or sa.hash != sb.hash) return false;
++    }
++    return true;
++}
++
++pub fn spansMatchPrefix(snap_spans: []const ImageSpan, prompt_spans: []const ImageSpan, prefix_len: usize) bool {
++    return spansEqual(snap_spans, spansWithinPrefix(prompt_spans, prefix_len));
++}
++
+ pub const CacheStats = struct {
+     hits: u64 = 0,
+     misses: u64 = 0,
+@@ -115,6 +147,7 @@ pub const MqaSliceOffsets = struct {
+ 
+ pub const PrefixSnapshot = struct {
+     tokens: []u32,
++    image_spans: []ImageSpan = &.{},
+     gdp_blob: []u8,
+     mqa_kv_blob: []u8,
+     last_norm_hidden: []u8,
+@@ -123,11 +156,14 @@ pub const PrefixSnapshot = struct {
+     last_used_seq: u64,
+ 
+     pub fn totalBytes(self: *const PrefixSnapshot) usize {
+-        return self.tokens.len * @sizeOf(u32) + self.gdp_blob.len + self.mqa_kv_blob.len + self.last_norm_hidden.len;
++        return self.tokens.len * @sizeOf(u32) +
++            self.image_spans.len * @sizeOf(ImageSpan) +
++            self.gdp_blob.len + self.mqa_kv_blob.len + self.last_norm_hidden.len;
+     }
+ 
+     pub fn deinit(self: *PrefixSnapshot, a: Allocator) void {
+         a.free(self.tokens);
++        if (self.image_spans.len > 0) a.free(self.image_spans);
+         a.free(self.gdp_blob);
+         a.free(self.mqa_kv_blob);
+         a.free(self.last_norm_hidden);
+@@ -140,39 +176,64 @@ pub const MatchResult = struct {
+     cached_len: usize,
+ };
+ 
+-/// Tracks the exact committed token prefix currently resident in one GPU slot's MQA/MTP KV caches.
++/// Tracks the exact committed token prefix and image spans currently resident in one GPU slot's MQA/MTP KV caches.
+ pub const SlotKvTrack = struct {
+     tokens: std.ArrayList(u32) = .empty,
++    image_spans: std.ArrayList(ImageSpan) = .empty,
+     mtp_valid_len: u32 = 0,
+ 
+     pub fn deinit(self: *SlotKvTrack, a: Allocator) void {
+         self.tokens.deinit(a);
++        self.image_spans.deinit(a);
+     }
+ 
+     pub fn clear(self: *SlotKvTrack) void {
+         self.tokens.clearRetainingCapacity();
++        self.image_spans.clearRetainingCapacity();
+         self.mtp_valid_len = 0;
+     }
+ 
+     pub fn truncate(self: *SlotKvTrack, new_len: usize, new_mtp_len: u32) void {
+         if (new_len < self.tokens.items.len) self.tokens.items.len = new_len;
++        const keep_spans = spansWithinPrefix(self.image_spans.items, self.tokens.items.len).len;
++        self.image_spans.items.len = keep_spans;
+         if (new_mtp_len < self.mtp_valid_len) self.mtp_valid_len = new_mtp_len;
+     }
+ 
+     pub fn setFromSlice(self: *SlotKvTrack, a: Allocator, toks: []const u32, mtp_len: u32) !void {
++        return self.setFromSliceWithImages(a, toks, &.{}, mtp_len);
++    }
++
++    pub fn setFromSliceWithImages(self: *SlotKvTrack, a: Allocator, toks: []const u32, spans: []const ImageSpan, mtp_len: u32) !void {
+         self.tokens.clearRetainingCapacity();
+         try self.tokens.appendSlice(a, toks);
++        self.image_spans.clearRetainingCapacity();
++        try self.image_spans.appendSlice(a, spansWithinPrefix(spans, toks.len));
+         self.mtp_valid_len = mtp_len;
+     }
+ 
+     pub fn appendCommitted(self: *SlotKvTrack, a: Allocator, toks: []const u32, mtp_len: u32) !void {
++        return self.appendCommittedWithImages(a, toks, self.image_spans.items, mtp_len);
++    }
++
++    pub fn appendCommittedWithImages(self: *SlotKvTrack, a: Allocator, toks: []const u32, all_spans: []const ImageSpan, mtp_len: u32) !void {
+         try self.tokens.appendSlice(a, toks);
++        const prefix_spans = spansWithinPrefix(all_spans, self.tokens.items.len);
++        if (prefix_spans.ptr != self.image_spans.items.ptr) {
++            self.image_spans.clearRetainingCapacity();
++            try self.image_spans.appendSlice(a, prefix_spans);
++        }
+         self.mtp_valid_len = mtp_len;
+     }
+ 
+     pub fn matchesPrefix(self: *const SlotKvTrack, want: []const u32, want_mtp_len: u32) bool {
++        return self.matchesPrefixWithImages(want, &.{}, want_mtp_len);
++    }
++
++    pub fn matchesPrefixWithImages(self: *const SlotKvTrack, want: []const u32, want_spans: []const ImageSpan, want_mtp_len: u32) bool {
+         if (self.tokens.items.len < want.len) return false;
+         if (self.mtp_valid_len < want_mtp_len) return false;
++        if (!spansMatchPrefix(want_spans, self.image_spans.items, want.len)) return false;
+         return std.mem.eql(u32, self.tokens.items[0..want.len], want);
+     }
+ };
+@@ -202,12 +263,18 @@ pub const PrefixCache = struct {
+ 
+     /// Finds the longest exact cached prefix (`<= prompt.len`, supporting exact prompt replay as well as extensions).
+     pub fn findBestMatch(self: *PrefixCache, prompt: []const u32) ?MatchResult {
++        return self.findBestMatchWithImages(prompt, &.{});
++    }
++
++    /// Finds the longest exact cached prefix whose token IDs and image embedding spans in `[0..slen)` match `prompt`.
++    pub fn findBestMatchWithImages(self: *PrefixCache, prompt: []const u32, image_spans: []const ImageSpan) ?MatchResult {
+         if (prompt.len == 0) return null;
+         var best_idx: ?usize = null;
+         var best_len: usize = 0;
+         for (self.snapshots.items, 0..) |*snap, i| {
+             const slen = snap.tokens.len;
+             if (slen == 0 or slen > prompt.len or slen <= best_len) continue;
++            if (!spansMatchPrefix(snap.image_spans, image_spans, slen)) continue;
+             if (std.mem.eql(u32, snap.tokens, prompt[0..slen])) {
+                 best_len = slen;
+                 best_idx = i;
+@@ -221,9 +288,14 @@ pub const PrefixCache = struct {
+         return null;
+     }
+ 
+-    pub fn findExact(self: *const PrefixCache, tokens: []const u32) ?usize {
++    pub fn findExact(self: *const PrefixCache, tokens: []const u32, image_spans: []const ImageSpan) ?usize {
+         for (self.snapshots.items, 0..) |*snap, i| {
+-            if (snap.tokens.len == tokens.len and std.mem.eql(u32, snap.tokens, tokens)) return i;
++            if (snap.tokens.len == tokens.len and
++                spansEqual(snap.image_spans, image_spans) and
++                std.mem.eql(u32, snap.tokens, tokens))
++            {
++                return i;
++            }
+         }
+         return null;
+     }
+@@ -252,7 +324,7 @@ pub const PrefixCache = struct {
+         self.seq_clock += 1;
+         snap.last_used_seq = self.seq_clock;
+ 
+-        if (self.findExact(snap.tokens)) |idx| {
++        if (self.findExact(snap.tokens, snap.image_spans)) |idx| {
+             const old_kind = self.snapshots.items[idx].kind;
+             const keep_kind: SnapshotKind = if (kindRank(snap.kind) >= kindRank(old_kind)) snap.kind else old_kind;
+             self.total_bytes -= self.snapshots.items[idx].totalBytes();
+@@ -315,9 +387,7 @@ pub const PrefixCache = struct {
+         var best_seq: u64 = std.math.maxInt(u64);
+         var best_idx: ?usize = null;
+         for (self.snapshots.items, 0..) |*s, i| {
+-            // Evict intermediate periodic checkpoints before conversation endpoints; otherwise pure LRU so an
+-            // active session's prompt_end (needed when clients strip reasoning_content) is never evicted ahead
+-            // of older unrelated conversations.
++            // Evict periodic checkpoints first; otherwise pure LRU keeps prompt_end/think_end hot.
+             const tier: u8 = if (s.kind == .periodic) 0 else 1;
+             if (tier < best_tier or (tier == best_tier and s.last_used_seq < best_seq)) {
+                 best_tier = tier;
+@@ -338,8 +408,9 @@ pub const PrefixCache = struct {
+ fn kindRank(k: SnapshotKind) u8 {
+     return switch (k) {
+         .periodic => 0,
+-        .prompt_end => 1,
+-        .gen_end => 2,
++        .think_end => 1,
++        .prompt_end => 2,
++        .gen_end => 3,
+     };
+ }
+ 
+diff --git a/zig/src/families/mistral5/prefix_cache_test.zig b/zig/src/families/mistral5/prefix_cache_test.zig
+index 7c569668..afe5c445 100644
+--- a/zig/src/families/mistral5/prefix_cache_test.zig
++++ b/zig/src/families/mistral5/prefix_cache_test.zig
+@@ -5,8 +5,21 @@ const pc = @import("prefix_cache.zig");
+ const Allocator = std.mem.Allocator;
+ 
+ fn makeDummySnapshot(a: Allocator, layout: pc.Layout, tokens: []const u32, kind: pc.SnapshotKind) !pc.PrefixSnapshot {
++    return makeDummySnapshotWithImages(a, layout, tokens, &.{}, kind);
++}
++
++fn makeDummySnapshotWithImages(
++    a: Allocator,
++    layout: pc.Layout,
++    tokens: []const u32,
++    spans: []const pc.ImageSpan,
++    kind: pc.SnapshotKind,
++) !pc.PrefixSnapshot {
+     const toks = try a.dupe(u32, tokens);
+     errdefer a.free(toks);
++    const p_spans = pc.spansWithinPrefix(spans, tokens.len);
++    const sp_copy: []pc.ImageSpan = if (p_spans.len > 0) try a.dupe(pc.ImageSpan, p_spans) else &.{};
++    errdefer if (sp_copy.len > 0) a.free(sp_copy);
+     const mtp_len: u32 = if (layout.mtp_enabled and tokens.len > 0) @intCast(tokens.len - 1) else 0;
+     const gdp = try a.alloc(u8, layout.gdp_total_bytes);
+     errdefer a.free(gdp);
+@@ -18,6 +31,7 @@ fn makeDummySnapshot(a: Allocator, layout: pc.Layout, tokens: []const u32, kind:
+     @memset(nh, 0);
+     return .{
+         .tokens = toks,
++        .image_spans = sp_copy,
+         .gdp_blob = gdp,
+         .mqa_kv_blob = kv,
+         .last_norm_hidden = nh,
+@@ -319,3 +333,124 @@ test "prefix_cache: bit-exact 0-drift greedy parity between cold prefill and GDP
+     }
+     try std.testing.expectEqual(cold_argmax, warm_argmax);
+ }
++
++test "prefix_cache: multimodal prefix hit, post-image reuse, and different-image invalidation" {
++    const a = std.testing.allocator;
++    const mini_lay = pc.Layout{
++        .n_gdp = 1,
++        .s_mat_bytes = 64,
++        .q_conv_bytes = 12,
++        .k_conv_bytes = 36,
++        .v_conv_bytes = 18,
++        .gdp_layer_bytes = 130,
++        .gdp_total_bytes = 130,
++        .n_mqa = 1,
++        .head_dim = 16,
++        .idx_dim = 8,
++        .dim = 16,
++        .mtp_enabled = true,
++    };
++    var cache = pc.PrefixCache.init(a, mini_lay);
++    defer cache.deinit();
++
++    var prompt = try a.alloc(u32, 1400);
++    defer a.free(prompt);
++    for (prompt, 0..) |*tok, i| tok.* = @intCast(100 + i);
++    // Simulate a Pixtral image span at [1010..1060) with [IMG]=10 tokens.
++    for (1010..1060) |p| prompt[p] = 10;
++
++    // Turn 1: text-only 1000-token prefix saved.
++    try std.testing.expect(try cache.insertSnapshot(try makeDummySnapshot(a, mini_lay, prompt[0..1000], .prompt_end)));
++
++    // Turn 2: multimodal request extending the 1000-token text prefix with image H1 at [1010..1060).
++    const img_h1 = [_]pc.ImageSpan{.{ .start_pos = 1010, .end_pos = 1060, .hash = 0x1111_2222_3333_4444 }};
++    const m2 = cache.findBestMatchWithImages(prompt[0..1100], &img_h1).?;
++    try std.testing.expectEqual(@as(usize, 1000), m2.cached_len);
++    try std.testing.expect(pc.isInsideImageSpan(&img_h1, 1030));
++    try std.testing.expect(!pc.isInsideImageSpan(&img_h1, 1060));
++
++    // Save post-image prompt_end snapshot and record GPU slot KV with image H1.
++    try std.testing.expect(try cache.insertSnapshot(try makeDummySnapshotWithImages(a, mini_lay, prompt[0..1100], &img_h1, .prompt_end)));
++    var slot_kv: pc.SlotKvTrack = .{};
++    defer slot_kv.deinit(a);
++    try slot_kv.setFromSliceWithImages(a, prompt[0..1100], &img_h1, 1099);
++
++    // Turn 3: follow-up extending post-image prompt with the SAME image H1 -> hits all 1100 tokens + GPU KV reuse!
++    const m3 = cache.findBestMatchWithImages(prompt[0..1250], &img_h1).?;
++    try std.testing.expectEqual(@as(usize, 1100), m3.cached_len);
++    const snap3 = &cache.snapshots.items[m3.index];
++    try std.testing.expect(slot_kv.matchesPrefixWithImages(snap3.tokens, snap3.image_spans, 1099));
++
++    // Turn 4: DIFFERENT image H2 with identical [IMG] token IDs at [1010..1060) invalidates H1 and falls back to 1000.
++    const img_h2 = [_]pc.ImageSpan{.{ .start_pos = 1010, .end_pos = 1060, .hash = 0x9999_8888_7777_6666 }};
++    const m4 = cache.findBestMatchWithImages(prompt[0..1100], &img_h2).?;
++    try std.testing.expectEqual(@as(usize, 1000), m4.cached_len);
++    try std.testing.expect(!slot_kv.matchesPrefixWithImages(prompt[0..1100], &img_h2, 1099));
++
++    // Inserting H2 snapshot at same length must NOT overwrite H1 snapshot (distinct image_spans keys).
++    try std.testing.expect(try cache.insertSnapshot(try makeDummySnapshotWithImages(a, mini_lay, prompt[0..1100], &img_h2, .prompt_end)));
++    try std.testing.expectEqual(@as(usize, 1100), cache.findBestMatchWithImages(prompt[0..1100], &img_h1).?.cached_len);
++    try std.testing.expectEqual(@as(usize, 1100), cache.findBestMatchWithImages(prompt[0..1100], &img_h2).?.cached_len);
++
++    // Multi-image turn: SAME H1 at [1010..1060) + NEW H3 at [1150..1200) -> hits 1100 tokens!
++    for (1150..1200) |p| prompt[p] = 10;
++    const imgs_h1_h3 = [_]pc.ImageSpan{
++        img_h1[0],
++        .{ .start_pos = 1150, .end_pos = 1200, .hash = 0xaaaa_bbbb_cccc_dddd },
++    };
++    try std.testing.expectEqual(@as(usize, 1100), cache.findBestMatchWithImages(prompt[0..1300], &imgs_h1_h3).?.cached_len);
++}
++
++test "prefix_cache: think_end boundary checkpoint recovers tool-call JSON formatting drift" {
++    const a = std.testing.allocator;
++    const mini_lay = pc.Layout{
++        .n_gdp = 1,
++        .s_mat_bytes = 64,
++        .q_conv_bytes = 12,
++        .k_conv_bytes = 36,
++        .v_conv_bytes = 18,
++        .gdp_layer_bytes = 130,
++        .gdp_total_bytes = 130,
++        .n_mqa = 1,
++        .head_dim = 16,
++        .idx_dim = 8,
++        .dim = 16,
++        .mtp_enabled = true,
++    };
++    var cache = pc.PrefixCache.init(a, mini_lay);
++    defer cache.deinit();
++    cache.max_snapshots = 4;
++    cache.short_threshold = 100;
++
++    var gen = try a.alloc(u32, 2200);
++    defer a.free(gen);
++    for (gen, 0..) |*tok, i| tok.* = @intCast(200 + i);
++
++    try std.testing.expect(try cache.insertSnapshot(try makeDummySnapshot(a, mini_lay, gen[0..1000], .prompt_end)));
++    try std.testing.expect(try cache.insertSnapshot(try makeDummySnapshot(a, mini_lay, gen[0..1500], .periodic)));
++    try std.testing.expect(try cache.insertSnapshot(try makeDummySnapshot(a, mini_lay, gen[0..1900], .think_end)));
++    try std.testing.expect(try cache.insertSnapshot(try makeDummySnapshot(a, mini_lay, gen[0..2000], .gen_end)));
++
++    // 1. Exact continuation matches full gen_end (2000).
++    try std.testing.expectEqual(@as(usize, 2000), cache.findBestMatch(gen[0..2100]).?.cached_len);
++
++    // 2. Client reformats tool-call JSON args at token 1950 -> misses gen_end (2000) but hits think_end (1900)!
++    const reformatted = try a.dupe(u32, gen[0..2100]);
++    defer a.free(reformatted);
++    reformatted[1950] = 999999;
++    try std.testing.expectEqual(@as(usize, 1900), cache.findBestMatch(reformatted).?.cached_len);
++
++    // 3. Client strips [THINK]...[/THINK] completely (diverges at 1000) -> falls back to prompt_end (1000).
++    const stripped = try a.dupe(u32, gen[0..1200]);
++    defer a.free(stripped);
++    stripped[1000] = 888888;
++    try std.testing.expectEqual(@as(usize, 1000), cache.findBestMatch(stripped).?.cached_len);
++
++    // 4. Under cache pressure, .periodic (1500) is evicted before .think_end (1900) / .prompt_end (1000).
++    var next_turn = try a.alloc(u32, 2200);
++    defer a.free(next_turn);
++    for (next_turn, 0..) |*tok, i| tok.* = @intCast(5000 + i);
++    try std.testing.expect(try cache.insertSnapshot(try makeDummySnapshot(a, mini_lay, next_turn[0..2100], .prompt_end)));
++    try std.testing.expectEqual(@as(usize, 1900), cache.findBestMatch(reformatted).?.cached_len);
++    try std.testing.expectEqual(@as(usize, 1000), cache.findBestMatch(stripped).?.cached_len);
++}
+diff --git a/zig/src/families/mistral5/server.zig b/zig/src/families/mistral5/server.zig
+index 3f29ecab..3f926830 100644
+--- a/zig/src/families/mistral5/server.zig
++++ b/zig/src/families/mistral5/server.zig
+@@ -209,6 +209,19 @@ const SharedState = struct {
+         self.mtp_stats.proposed_tokens += mtp_prop;
+         self.mtp_stats.accepted_tokens += mtp_acc;
+     }
++
++    fn saveDecodeSnapshot(
++        self: *SharedState,
++        slot: usize,
++        tokens: []const u32,
++        image_spans: []const prefix_cache_mod.ImageSpan,
++        use_mtp: bool,
++        kind: prefix_cache_mod.SnapshotKind,
++    ) !void {
++        const mtp_len: u32 = if (use_mtp) @intCast(tokens.len -| 1) else 0;
++        const snap = try self.eng.savePrefixSnapshot(self.a, self.prefix_cache.layout, slot, tokens, image_spans, mtp_len, kind);
++        _ = try self.prefix_cache.insertSnapshot(snap);
++    }
+ };
+ 
+ fn workerEntry(shared: *SharedState, fd: c_int, req_id: u64) void {
+@@ -261,7 +274,7 @@ fn handleConn(shared: *SharedState, fd: c_int, rng: *std.Random.DefaultPrng, req
+         return http.sendJson(a, fd, "200 OK", resp);
+     }
+     if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/tokenize")) {
+-        return handleTokenize(a, fd, shared.tk, req.body);
++        return server_chat.handleTokenize(a, fd, shared.tk, req.body);
+     }
+     if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/v1/completions")) {
+         return handleCompletions(shared, fd, rng, req_id, req.body, false);
+@@ -272,35 +285,6 @@ fn handleConn(shared: *SharedState, fd: c_int, rng: *std.Random.DefaultPrng, req
+     return http.sendJson(a, fd, "404 Not Found", "{\"error\":\"not found\"}");
+ }
+ 
+-fn handleTokenize(a: Allocator, fd: c_int, tk: *const tekken.Tekken, body: []const u8) !void {
+-    const parsed = std.json.parseFromSlice(std.json.Value, a, body, .{}) catch {
+-        return http.sendJson(a, fd, "400 Bad Request", "{\"error\":\"invalid json\"}");
+-    };
+-    defer parsed.deinit();
+-    const o = parsed.value.object;
+-    const prompt = if (o.get("prompt")) |v| (if (v == .string) v.string else "") else "";
+-    const add_spec = if (o.get("add_special_tokens")) |v| (if (v == .bool) v.bool else true) else true;
+-    const enc = try tk.encode(prompt, false);
+-    defer a.free(enc);
+-
+-    var out: std.ArrayList(u8) = .empty;
+-    defer out.deinit(a);
+-    try out.appendSlice(a, "{\"tokens\":[");
+-    var first = true;
+-    if (add_spec) {
+-        try out.appendSlice(a, "1");
+-        first = false;
+-    }
+-    for (enc) |id| {
+-        if (!first) try out.append(a, ',');
+-        first = false;
+-        var b: [16]u8 = undefined;
+-        try out.appendSlice(a, try std.fmt.bufPrint(&b, "{d}", .{id}));
+-    }
+-    try out.appendSlice(a, "]}");
+-    return http.sendJson(a, fd, "200 OK", out.items);
+-}
+-
+ fn handleCompletions(
+     shared: *SharedState,
+     fd: c_int,
+@@ -335,13 +319,15 @@ fn handleCompletions(
+     defer if (vis_batch) |*vb| vb.deinit();
+     var vis_row_map: ?[]i32 = null;
+     defer if (vis_row_map) |rm| a.free(rm);
++    var vis_image_spans: ?[]prefix_cache_mod.ImageSpan = null;
++    defer if (vis_image_spans) |sp| a.free(sp);
+ 
+     var allow_tools = false;
+     var in_ids: []u32 = undefined;
+     if (is_chat) {
+         const msgs_val = o.get("messages") orelse return http.sendJson(a, fd, "400 Bad Request", "{\"error\":\"missing messages\"}");
+         if (msgs_val != .array) return http.sendJson(a, fd, "400 Bad Request", "{\"error\":\"messages must be array\"}");
+-        in_ids = try server_chat.encodeChatPrompt(a, shared.vision_ep, eng, tk, o, msgs_val.array.items, &vis_batch, &vis_row_map, &allow_tools) orelse {
++        in_ids = try server_chat.encodeChatPrompt(a, shared.vision_ep, eng, tk, o, msgs_val.array.items, &vis_batch, &vis_row_map, &vis_image_spans, &allow_tools) orelse {
+             return http.sendJson(a, fd, "400 Bad Request", "{\"error\":\"invalid chat messages or vision payload\"}");
+         };
+     } else {
+@@ -359,7 +345,7 @@ fn handleCompletions(
+     }
+ 
+     const use_mtp = shared.mtp_depth > 0 and eng.mtp.enabled;
+-    const can_cache = (vis_batch == null);
++    const image_spans: []const prefix_cache_mod.ImageSpan = vis_image_spans orelse &.{};
+     const pf_t0 = std.Io.Clock.awake.now(io);
+     var cached_pt: usize = 0;
+     var next_tok: u32 = 0;
+@@ -367,29 +353,24 @@ fn handleCompletions(
+     {
+         shared.gpu_mu.lockUncancelable(io);
+         defer shared.gpu_mu.unlock(io);
+-        if (can_cache) {
+-            if (shared.prefix_cache.findBestMatch(in_ids)) |match| {
+-                const snap = &shared.prefix_cache.snapshots.items[match.index];
+-                const exact_hit = (match.cached_len == in_ids.len);
+-                const want_mtp: u32 = if (use_mtp) snap.mtp_kv_len else 0;
+-                const reuse_gpu_kv = shared.slot_kv[slot].matchesPrefix(snap.tokens, want_mtp);
+-                const bridge_tok: ?u32 = if (exact_hit) null else in_ids[match.cached_len];
+-                try eng.restorePrefixSnapshot(shared.prefix_cache.layout, slot, snap, reuse_gpu_kv, use_mtp, bridge_tok);
+-                const restored_mtp_len: u32 = if (!use_mtp) 0 else if (exact_hit) snap.mtp_kv_len else @intCast(match.cached_len);
+-                try shared.slot_kv[slot].setFromSlice(a, snap.tokens, restored_mtp_len);
+-                cached_pt = match.cached_len;
+-                shared.prefix_cache.recordMatchOutcome(cached_pt, reuse_gpu_kv);
+-                if (exact_hit) {
+-                    next_tok = try eng.sampleFromNormBuf(temperature, top_p, min_p, rng);
+-                }
+-            } else {
+-                try eng.resetSlot(slot);
+-                shared.slot_kv[slot].clear();
+-                shared.prefix_cache.recordMatchOutcome(0, false);
++        if (shared.prefix_cache.findBestMatchWithImages(in_ids, image_spans)) |match| {
++            const snap = &shared.prefix_cache.snapshots.items[match.index];
++            const exact_hit = (match.cached_len == in_ids.len);
++            const want_mtp: u32 = if (use_mtp) snap.mtp_kv_len else 0;
++            const reuse_gpu_kv = shared.slot_kv[slot].matchesPrefixWithImages(snap.tokens, snap.image_spans, want_mtp);
++            const bridge_tok: ?u32 = if (exact_hit) null else in_ids[match.cached_len];
++            try eng.restorePrefixSnapshot(shared.prefix_cache.layout, slot, snap, reuse_gpu_kv, use_mtp, bridge_tok);
++            const restored_mtp_len: u32 = if (!use_mtp) 0 else if (exact_hit) snap.mtp_kv_len else @intCast(match.cached_len);
++            try shared.slot_kv[slot].setFromSliceWithImages(a, snap.tokens, snap.image_spans, restored_mtp_len);
++            cached_pt = match.cached_len;
++            shared.prefix_cache.recordMatchOutcome(cached_pt, reuse_gpu_kv);
++            if (exact_hit) {
++                next_tok = try eng.sampleFromNormBuf(temperature, top_p, min_p, rng);
+             }
+         } else {
+             try eng.resetSlot(slot);
+             shared.slot_kv[slot].clear();
++            shared.prefix_cache.recordMatchOutcome(0, false);
+         }
+     }
+ 
+@@ -426,18 +407,14 @@ fn handleCompletions(
+         pos += @intCast(chunk_len);
+         off += chunk_len;
+ 
+-        if (can_cache) {
+-            const mtp_valid: u32 = if (!use_mtp) 0 else if (is_last_chunk) pos -| 1 else pos;
+-            try shared.slot_kv[slot].appendCommitted(a, chunk_ids, mtp_valid);
+-            if (!is_last_chunk and off >= next_ckpt) {
+-                try eng.computeLastRowNorm(chunk_len - 1);
+-                const snap = try eng.savePrefixSnapshot(a, shared.prefix_cache.layout, slot, in_ids[0..off], if (use_mtp) @intCast(off -| 1) else 0, .periodic);
+-                _ = try shared.prefix_cache.insertSnapshot(snap);
+-                next_ckpt = ((off / ckpt_stride) + 1) * ckpt_stride;
+-            } else if (is_last_chunk) {
+-                const snap = try eng.savePrefixSnapshot(a, shared.prefix_cache.layout, slot, in_ids, if (use_mtp) @intCast(in_ids.len -| 1) else 0, .prompt_end);
+-                _ = try shared.prefix_cache.insertSnapshot(snap);
+-            }
++        const mtp_valid: u32 = if (!use_mtp) 0 else if (is_last_chunk) pos -| 1 else pos;
++        try shared.slot_kv[slot].appendCommittedWithImages(a, chunk_ids, image_spans, mtp_valid);
++        if (!is_last_chunk and !prefix_cache_mod.isInsideImageSpan(image_spans, off) and off >= next_ckpt) {
++            try eng.computeLastRowNorm(chunk_len - 1);
++            try shared.saveDecodeSnapshot(slot, in_ids[0..off], image_spans, use_mtp, .periodic);
++            next_ckpt = ((off / ckpt_stride) + 1) * ckpt_stride;
++        } else if (is_last_chunk) {
++            try shared.saveDecodeSnapshot(slot, in_ids, image_spans, use_mtp, .prompt_end);
+         }
+     }
+     const pf_ms = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).nanoseconds - pf_t0.nanoseconds)) / 1e6;
+@@ -464,7 +441,11 @@ fn handleCompletions(
+     var single_step_used = false;
+     var committed_tokens: std.ArrayList(u32) = .empty;
+     defer committed_tokens.deinit(a);
+-    if (can_cache) try committed_tokens.appendSlice(a, in_ids);
++    try committed_tokens.appendSlice(a, in_ids);
++    var next_gen_ckpt: usize = ((in_ids.len / ckpt_stride) + 1) * ckpt_stride;
++    var last_ckpt_len: usize = in_ids.len;
++    var saved_think_ckpt = false;
++    var saved_tool_ckpt = false;
+ 
+     var step: u32 = 0;
+     while (step < max_tokens and pos < eng.max_seq) {
+@@ -473,6 +454,15 @@ fn handleCompletions(
+             finish_reason = "stop";
+             break;
+         }
++        if ((!use_mtp or !single_step_used) and committed_tokens.items.len >= in_ids.len + 16 and committed_tokens.items.len > last_ckpt_len) {
++            if ((!saved_think_ckpt and tok == chat_mod.Special.think_end) or (!saved_tool_ckpt and tok == chat_mod.Special.tool_calls)) {
++                shared.gpu_mu.lockUncancelable(io);
++                defer shared.gpu_mu.unlock(io);
++                try shared.saveDecodeSnapshot(slot, committed_tokens.items, image_spans, use_mtp, .think_end);
++                last_ckpt_len = committed_tokens.items.len;
++                if (tok == chat_mod.Special.think_end) saved_think_ckpt = true else saved_tool_ckpt = true;
++            }
++        }
+         comp_tokens += 1;
+         step += 1;
+         try parser.feedToken(tk, tok, &emitter, http.SseEmitter.onEvent);
+@@ -491,7 +481,7 @@ fn handleCompletions(
+                     const ds = try eng.forwardMtpDraftSampled(slot, cur_in, mtp_base_pos + @as(u32, @intCast(d_count)), temperature, top_p, min_p, rng);
+                     drafts[d_count] = ds;
+                     cur_in = ds.token_id;
+-                    if (ds.token_id == chat_mod.Special.eos) {
++                    if (ds.token_id == chat_mod.Special.eos or (!saved_think_ckpt and ds.token_id == chat_mod.Special.think_end) or (!saved_tool_ckpt and ds.token_id == chat_mod.Special.tool_calls)) {
+                         d_count += 1;
+                         break;
+                     }
+@@ -501,11 +491,22 @@ fn handleCompletions(
+                 shared.gpu_mu.lockUncancelable(io);
+                 defer shared.gpu_mu.unlock(io);
+                 const vres = try eng.verifyMtpDraftsSampled(slot, tok, drafts[0..d_count], pos, temperature, top_p, min_p, rng);
+-                if (can_cache) {
+-                    try committed_tokens.append(a, tok);
+-                    for (0..vres.accepted_drafts) |ei| try committed_tokens.append(a, vres.emitted[ei]);
+-                    const new_pos: u32 = pos + @as(u32, @intCast(vres.accepted_drafts + 1));
+-                    try shared.slot_kv[slot].setFromSlice(a, committed_tokens.items, new_pos -| 1);
++                try committed_tokens.append(a, tok);
++                for (0..vres.accepted_drafts) |ei| try committed_tokens.append(a, vres.emitted[ei]);
++                const new_pos: u32 = pos + @as(u32, @intCast(vres.accepted_drafts + 1));
++                try shared.slot_kv[slot].setFromSliceWithImages(a, committed_tokens.items, image_spans, new_pos -| 1);
++                const clen = committed_tokens.items.len;
++                const last_t = committed_tokens.items[clen - 1];
++                if (!single_step_used and clen > last_ckpt_len and clen >= in_ids.len + 16) {
++                    if ((!saved_think_ckpt and last_t == chat_mod.Special.think_end) or (!saved_tool_ckpt and last_t == chat_mod.Special.tool_calls)) {
++                        try shared.saveDecodeSnapshot(slot, committed_tokens.items, image_spans, use_mtp, .think_end);
++                        last_ckpt_len = clen;
++                        if (last_t == chat_mod.Special.think_end) saved_think_ckpt = true else saved_tool_ckpt = true;
++                    } else if (clen >= next_gen_ckpt) {
++                        try shared.saveDecodeSnapshot(slot, committed_tokens.items, image_spans, use_mtp, .periodic);
++                        last_ckpt_len = clen;
++                        next_gen_ckpt = ((clen / ckpt_stride) + 1) * ckpt_stride;
++                    }
+                 }
+                 break :blk vres;
+             };
+@@ -535,26 +536,21 @@ fn handleCompletions(
+             next_tok = try eng.forwardTokenSlot(slot, tok, pos, null, true, temperature, top_p, min_p, rng);
+             pos += 1;
+             single_step_used = true;
+-            if (can_cache) {
+-                try committed_tokens.append(a, tok);
+-                const mtp_v: u32 = if (use_mtp) shared.slot_kv[slot].mtp_valid_len else 0;
+-                try shared.slot_kv[slot].setFromSlice(a, committed_tokens.items, mtp_v);
++            try committed_tokens.append(a, tok);
++            const mtp_v: u32 = if (use_mtp) shared.slot_kv[slot].mtp_valid_len else 0;
++            try shared.slot_kv[slot].setFromSliceWithImages(a, committed_tokens.items, image_spans, mtp_v);
++            if (!use_mtp and committed_tokens.items.len >= next_gen_ckpt) {
++                try shared.saveDecodeSnapshot(slot, committed_tokens.items, image_spans, false, .periodic);
++                last_ckpt_len = committed_tokens.items.len;
++                next_gen_ckpt = ((committed_tokens.items.len / ckpt_stride) + 1) * ckpt_stride;
+             }
+         }
+     }
+ 
+-    if (can_cache and committed_tokens.items.len > in_ids.len and (!use_mtp or !single_step_used)) {
++    if (committed_tokens.items.len > in_ids.len and (!use_mtp or !single_step_used)) {
+         shared.gpu_mu.lockUncancelable(io);
+         defer shared.gpu_mu.unlock(io);
+-        const snap = try eng.savePrefixSnapshot(
+-            a,
+-            shared.prefix_cache.layout,
+-            slot,
+-            committed_tokens.items,
+-            if (use_mtp) @intCast(committed_tokens.items.len -| 1) else 0,
+-            .gen_end,
+-        );
+-        _ = try shared.prefix_cache.insertSnapshot(snap);
++        try shared.saveDecodeSnapshot(slot, committed_tokens.items, image_spans, use_mtp, .gen_end);
+     }
+ 
+     try parser.finish(&emitter, http.SseEmitter.onEvent);
+diff --git a/zig/src/families/mistral5/server_chat.zig b/zig/src/families/mistral5/server_chat.zig
+index a2f4d424..6f95d5db 100644
+--- a/zig/src/families/mistral5/server_chat.zig
++++ b/zig/src/families/mistral5/server_chat.zig
+@@ -3,6 +3,7 @@ const std = @import("std");
+ const engine_mod = @import("cuda_engine.zig");
+ const chat_mod = @import("chat.zig");
+ const vision_mod = @import("vision.zig");
++const prefix_cache_mod = @import("prefix_cache.zig");
+ const http = @import("server_http.zig");
+ const tekken = @import("tekken");
+ const Allocator = std.mem.Allocator;
+@@ -16,6 +17,7 @@ pub fn encodeChatPrompt(
+     items: []const std.json.Value,
+     vis_batch: *?vision_mod.VisionBatch,
+     vis_row_map: *?[]i32,
++    vis_image_spans: *?[]prefix_cache_mod.ImageSpan,
+     allow_tools: *bool,
+ ) !?[]u32 {
+     const tool_choice = http.parseToolChoice(o);
+@@ -136,7 +138,9 @@ pub fn encodeChatPrompt(
+         .model_settings_json = model_settings_json,
+     });
+     if (vis_batch.*) |*vb| {
+-        vis_row_map.* = try vision_mod.buildVisionRowMap(a, ids, chat_mod.Special.image, vb.totalRows());
++        const rm = try vision_mod.buildVisionRowMap(a, ids, chat_mod.Special.image, vb.totalRows());
++        vis_row_map.* = rm;
++        vis_image_spans.* = try vision_mod.buildImageSpans(a, rm, vb, eng.cfg.dim);
+     }
+     return ids;
+ }
+@@ -210,3 +214,32 @@ pub fn sendCompletionResponse(
+     }
+     return http.sendJson(a, fd, "200 OK", resp.items);
+ }
++
++pub fn handleTokenize(a: Allocator, fd: c_int, tk: *const tekken.Tekken, body: []const u8) !void {
++    const parsed = std.json.parseFromSlice(std.json.Value, a, body, .{}) catch {
++        return http.sendJson(a, fd, "400 Bad Request", "{\"error\":\"invalid json\"}");
++    };
++    defer parsed.deinit();
++    const o = parsed.value.object;
++    const prompt = if (o.get("prompt")) |v| (if (v == .string) v.string else "") else "";
++    const add_spec = if (o.get("add_special_tokens")) |v| (if (v == .bool) v.bool else true) else true;
++    const enc = try tk.encode(prompt, false);
++    defer a.free(enc);
++
++    var out: std.ArrayList(u8) = .empty;
++    defer out.deinit(a);
++    try out.appendSlice(a, "{\"tokens\":[");
++    var first = true;
++    if (add_spec) {
++        try out.appendSlice(a, "1");
++        first = false;
++    }
++    for (enc) |id| {
++        if (!first) try out.append(a, ',');
++        first = false;
++        var b: [16]u8 = undefined;
++        try out.appendSlice(a, try std.fmt.bufPrint(&b, "{d}", .{id}));
++    }
++    try out.appendSlice(a, "]}");
++    return http.sendJson(a, fd, "200 OK", out.items);
++}
+diff --git a/zig/src/families/mistral5/vision.zig b/zig/src/families/mistral5/vision.zig
+index 5f690c49..43ba3a74 100644
+--- a/zig/src/families/mistral5/vision.zig
++++ b/zig/src/families/mistral5/vision.zig
+@@ -1,6 +1,7 @@
+ //! Mistral 5 Pixtral vision sidecar TCP client and multimodal prompt row-splice planner (0 GiB steady-state VRAM).
+ const std = @import("std");
+ const chat = @import("chat.zig");
++const prefix_cache = @import("prefix_cache.zig");
+ const Allocator = std.mem.Allocator;
+ const c = std.c;
+ const posix = std.posix;
+@@ -119,6 +120,48 @@ pub fn buildVisionRowMap(a: Allocator, token_ids: []const u32, image_token_id: u
+     return map;
+ }
+ 
++/// Computes sorted per-image `(start_pos, end_pos, hash)` spans from the prompt row map and BF16 vision embeddings.
++pub fn buildImageSpans(
++    a: Allocator,
++    vis_row_map: []const i32,
++    vis_batch: *const VisionBatch,
++    dim: u32,
++) ![]prefix_cache.ImageSpan {
++    const spans = try a.alloc(prefix_cache.ImageSpan, vis_batch.images.len);
++    errdefer a.free(spans);
++    const row_bytes: usize = @as(usize, dim) * 2;
++    var row_cursor: usize = 0;
++    var tok_cursor: usize = 0;
++
++    for (vis_batch.images, 0..) |img, i| {
++        const first_row: i32 = @intCast(row_cursor);
++        const last_row: i32 = @intCast(row_cursor + img.rows - 1);
++        while (tok_cursor < vis_row_map.len and vis_row_map[tok_cursor] != first_row) : (tok_cursor += 1) {}
++        if (tok_cursor >= vis_row_map.len) return error.VisionRowUnderflow;
++        const start_pos: u32 = @intCast(tok_cursor);
++        while (tok_cursor < vis_row_map.len and vis_row_map[tok_cursor] != last_row) : (tok_cursor += 1) {}
++        if (tok_cursor >= vis_row_map.len) return error.VisionRowUnderflow;
++        const end_pos: u32 = @intCast(tok_cursor + 1);
++        tok_cursor += 1;
++
++        var hasher = std.hash.Wyhash.init(img.hash);
++        hasher.update(std.mem.asBytes(&img.grid.merged_rows));
++        hasher.update(std.mem.asBytes(&img.grid.merged_cols));
++        hasher.update(std.mem.asBytes(&img.rows));
++        const byte_start = row_cursor * row_bytes;
++        const byte_end = (row_cursor + img.rows) * row_bytes;
++        if (byte_end > vis_batch.bf16_bytes.len) return error.VisionByteLengthMismatch;
++        hasher.update(vis_batch.bf16_bytes[byte_start..byte_end]);
++        spans[i] = .{
++            .start_pos = start_pos,
++            .end_pos = end_pos,
++            .hash = hasher.final(),
++        };
++        row_cursor += img.rows;
++    }
++    return spans;
++}
++
+ /// Extracts base64 payload from an OpenAI `data:image/...;base64,...` URL or raw base64 string.
+ pub fn extractBase64Payload(url_or_b64: []const u8) ![]const u8 {
+     if (std.mem.startsWith(u8, url_or_b64, "data:")) {
+@@ -238,4 +281,21 @@ test "mistral5 vision: RPC framing, reply parsing, data-URL extraction, and row
+     const rmap = try buildVisionRowMap(a, prompt_ids.items, chat.Special.image, 6);
+     defer a.free(rmap);
+     try std.testing.expectEqualSlices(i32, &.{ -1, -1, 0, 1, 2, -1, 3, 4, 5, -1, -1 }, rmap);
++
++    const bf16_a = try a.alloc(u8, 6 * 8 * 2);
++    defer a.free(bf16_a);
++    @memset(bf16_a, 0x11);
++    const bf16_b = try a.dupe(u8, bf16_a);
++    defer a.free(bf16_b);
++    bf16_b[0] = 0x22;
++    const vb_a = VisionBatch{ .a = a, .images = imgs, .bf16_bytes = bf16_a };
++    const vb_b = VisionBatch{ .a = a, .images = imgs, .bf16_bytes = bf16_b };
++    const spans_a = try buildImageSpans(a, rmap, &vb_a, 8);
++    defer a.free(spans_a);
++    const spans_b = try buildImageSpans(a, rmap, &vb_b, 8);
++    defer a.free(spans_b);
++    try std.testing.expectEqual(@as(usize, 1), spans_a.len);
++    try std.testing.expectEqual(@as(u32, 2), spans_a[0].start_pos);
++    try std.testing.expectEqual(@as(u32, 9), spans_a[0].end_pos);
++    try std.testing.expect(spans_a[0].hash != spans_b[0].hash);
+ }
