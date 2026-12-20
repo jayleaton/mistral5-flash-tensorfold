@@ -1,0 +1,341 @@
+From 906631cc2a18bd295a2321e76edcfa7638565534 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 11:45:19 +0700
+Subject: [PATCH 7/7] mistral5: exact-replay prefix cache hit, cached_tokens
+ usage, and LRU prompt_end retention
+
+---
+ zig/src/families/mistral5/cuda_engine.zig     | 12 ++++-
+ zig/src/families/mistral5/cuda_prefill.zig    | 49 ++++++++++++-------
+ zig/src/families/mistral5/cuda_prefix_io.zig  | 17 ++++---
+ zig/src/families/mistral5/cuda_steps.zig      |  1 +
+ zig/src/families/mistral5/prefix_cache.zig    | 25 +++-------
+ .../families/mistral5/prefix_cache_test.zig   | 20 ++++++++
+ zig/src/families/mistral5/server.zig          | 14 ++++--
+ zig/src/families/mistral5/server_chat.zig     |  9 ++--
+ 8 files changed, 95 insertions(+), 52 deletions(-)
+
+diff --git a/zig/src/families/mistral5/cuda_engine.zig b/zig/src/families/mistral5/cuda_engine.zig
+index d03e90f4..c9bdbe10 100644
+--- a/zig/src/families/mistral5/cuda_engine.zig
++++ b/zig/src/families/mistral5/cuda_engine.zig
+@@ -486,6 +486,16 @@ pub const Engine = struct {
+         return steps.computeRowNormIntoBuf(self, row_idx);
+     }
+ 
++    pub fn sampleFromNormBuf(
++        self: *Engine,
++        temperature: f32,
++        top_p: f32,
++        min_p: f32,
++        rng: ?*std.Random.DefaultPrng,
++    ) !u32 {
++        return steps.sampleFromNormBuf(self, temperature, top_p, min_p, rng);
++    }
++
+     pub fn savePrefixSnapshot(
+         self: *Engine,
+         a: Allocator,
+@@ -505,7 +515,7 @@ pub const Engine = struct {
+         snap: *const prefix_cache.PrefixSnapshot,
+         reuse_gpu_kv: bool,
+         use_mtp: bool,
+-        next_token_for_mtp: u32,
++        next_token_for_mtp: ?u32,
+     ) !void {
+         return prefix_io.restoreSnapshot(self, layout, slot, snap, reuse_gpu_kv, use_mtp, next_token_for_mtp);
+     }
+diff --git a/zig/src/families/mistral5/cuda_prefill.zig b/zig/src/families/mistral5/cuda_prefill.zig
+index 68c27297..19c80f9d 100644
+--- a/zig/src/families/mistral5/cuda_prefill.zig
++++ b/zig/src/families/mistral5/cuda_prefill.zig
+@@ -509,6 +509,35 @@ pub fn computeRowNormIntoBuf(self: anytype, row_idx: usize) !void {
+     try self.cuda.launchOn(self.stream, self.k.wide_read_rms_norm, .{ 1, 1, 1 }, .{ 256, 1, 1 }, (self.cfg.dim + 256) * 4, &args);
+ }
+ 
++/// Projects post-final_norm hidden state in `norm_buf` through `lm_head` and samples the next token.
++pub fn sampleFromNormBuf(
++    self: anytype,
++    temperature: f32,
++    top_p: f32,
++    min_p: f32,
++    rng: ?*std.Random.DefaultPrng,
++) !u32 {
++    const dim: i32 = @intCast(self.cfg.dim);
++    const vocab: i32 = @intCast(self.cfg.vocab_size);
++    try self.gemvFp8F32(self.lm_head, self.norm_buf, self.logits_f32_buf, vocab, dim);
++    if (temperature <= 0.0 or rng == null) {
++        var pl = self.logits_f32_buf;
++        var po = self.argmax_buf;
++        var pv = vocab;
++        var args = [_]?*anyopaque{ &pl, &po, &pv };
++        try self.cuda.launchOn(self.stream, self.k.argmax_f32, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
++        var next_id: i32 = 0;
++        try self.cuda.dtohAsync(std.mem.asBytes(&next_id), self.argmax_buf, self.stream);
++        try self.cuda.syncStream(self.stream);
++        return @intCast(next_id);
++    }
++    const raw = try self.a.alloc(f32, self.cfg.vocab_size);
++    defer self.a.free(raw);
++    try self.cuda.dtohAsync(std.mem.sliceAsBytes(raw), self.logits_f32_buf, self.stream);
++    try self.cuda.syncStream(self.stream);
++    return types.sampleF32Logits(raw, temperature, top_p, min_p, rng.?);
++}
++
+ /// Runs one prefill chunk (`<= prefill_max_batch` tokens), fills MTP KV cache, and optionally samples logits.
+ pub fn forwardPrefillChunk(
+     self: anytype,
+@@ -532,23 +561,5 @@ pub fn forwardPrefillChunk(
+     if (!compute_last_logits) return 0;
+ 
+     try computeRowNormIntoBuf(self, token_ids.len - 1);
+-    const dim: i32 = @intCast(self.cfg.dim);
+-    const vocab: i32 = @intCast(self.cfg.vocab_size);
+-    try self.gemvFp8F32(self.lm_head, self.norm_buf, self.logits_f32_buf, vocab, dim);
+-    if (temperature <= 0.0 or rng == null) {
+-        var pl = self.logits_f32_buf;
+-        var po = self.argmax_buf;
+-        var pv = vocab;
+-        var args = [_]?*anyopaque{ &pl, &po, &pv };
+-        try self.cuda.launchOn(self.stream, self.k.argmax_f32, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+-        var next_id: i32 = 0;
+-        try self.cuda.dtohAsync(std.mem.asBytes(&next_id), self.argmax_buf, self.stream);
+-        try self.cuda.syncStream(self.stream);
+-        return @intCast(next_id);
+-    }
+-    const raw = try self.a.alloc(f32, self.cfg.vocab_size);
+-    defer self.a.free(raw);
+-    try self.cuda.dtohAsync(std.mem.sliceAsBytes(raw), self.logits_f32_buf, self.stream);
+-    try self.cuda.syncStream(self.stream);
+-    return types.sampleF32Logits(raw, temperature, top_p, min_p, rng.?);
++    return sampleFromNormBuf(self, temperature, top_p, min_p, rng);
+ }
+diff --git a/zig/src/families/mistral5/cuda_prefix_io.zig b/zig/src/families/mistral5/cuda_prefix_io.zig
+index f0ad910e..b1b66d78 100644
+--- a/zig/src/families/mistral5/cuda_prefix_io.zig
++++ b/zig/src/families/mistral5/cuda_prefix_io.zig
+@@ -102,7 +102,8 @@ pub fn saveSnapshot(
+     };
+ }
+ 
+-/// Restores GDP-3 state (and MQA/MTP KV when GPU KV was clobbered), then bridges MTP KV for `next_token_for_mtp`.
++/// Restores GDP-3 state (and MQA/MTP KV when GPU KV was clobbered), then either bridges MTP KV for
++/// `next_token_for_mtp` (prefix extension) or restores `last_norm_hidden` into `norm_buf` (exact prompt replay).
+ pub fn restoreSnapshot(
+     eng: anytype,
+     layout: prefix_cache.Layout,
+@@ -110,7 +111,7 @@ pub fn restoreSnapshot(
+     snap: *const prefix_cache.PrefixSnapshot,
+     reuse_gpu_kv: bool,
+     use_mtp: bool,
+-    next_token_for_mtp: u32,
++    next_token_for_mtp: ?u32,
+ ) !void {
+     const sl = &eng.slots[slot];
+     var g_off: usize = 0;
+@@ -135,10 +136,14 @@ pub fn restoreSnapshot(
+         }
+     }
+ 
+-    if (use_mtp and eng.mtp.enabled and snap.tokens.len > 0) {
+-        try eng.cuda.htodAsync(eng.mtp_norm_snaps, snap.last_norm_hidden, eng.stream);
+-        const bridge = [_]u32{next_token_for_mtp};
+-        try prefill.fillMtpCache(eng, slot, @intCast(snap.tokens.len - 1), &bridge, true);
++    if (next_token_for_mtp) |next_tok| {
++        if (use_mtp and eng.mtp.enabled and snap.tokens.len > 0) {
++            try eng.cuda.htodAsync(eng.mtp_norm_snaps, snap.last_norm_hidden, eng.stream);
++            const bridge = [_]u32{next_tok};
++            try prefill.fillMtpCache(eng, slot, @intCast(snap.tokens.len - 1), &bridge, true);
++        }
++    } else {
++        try eng.cuda.htodAsync(eng.norm_buf, snap.last_norm_hidden, eng.stream);
+     }
+     try eng.cuda.syncStream(eng.stream);
+ }
+diff --git a/zig/src/families/mistral5/cuda_steps.zig b/zig/src/families/mistral5/cuda_steps.zig
+index 45e80d0b..77b1fe75 100644
+--- a/zig/src/families/mistral5/cuda_steps.zig
++++ b/zig/src/families/mistral5/cuda_steps.zig
+@@ -11,6 +11,7 @@ pub const DraftSample = prefill.DraftSample;
+ pub const forwardPrefillChunk = prefill.forwardPrefillChunk;
+ pub const fillMtpCache = prefill.fillMtpCache;
+ pub const computeRowNormIntoBuf = prefill.computeRowNormIntoBuf;
++pub const sampleFromNormBuf = prefill.sampleFromNormBuf;
+ 
+ pub fn recordStep(self: anytype, slot: usize, compute_logits: bool) !void {
+     const dim: i32 = @intCast(self.cfg.dim);
+diff --git a/zig/src/families/mistral5/prefix_cache.zig b/zig/src/families/mistral5/prefix_cache.zig
+index 2e89f9e2..da27abf3 100644
+--- a/zig/src/families/mistral5/prefix_cache.zig
++++ b/zig/src/families/mistral5/prefix_cache.zig
+@@ -200,14 +200,14 @@ pub const PrefixCache = struct {
+         self.* = undefined;
+     }
+ 
+-    /// Finds the longest exact cached prefix strictly shorter than `prompt` so at least 1 token produces fresh logits.
++    /// Finds the longest exact cached prefix (`<= prompt.len`, supporting exact prompt replay as well as extensions).
+     pub fn findBestMatch(self: *PrefixCache, prompt: []const u32) ?MatchResult {
+-        if (prompt.len <= 1) return null;
++        if (prompt.len == 0) return null;
+         var best_idx: ?usize = null;
+         var best_len: usize = 0;
+         for (self.snapshots.items, 0..) |*snap, i| {
+             const slen = snap.tokens.len;
+-            if (slen == 0 or slen >= prompt.len or slen <= best_len) continue;
++            if (slen == 0 or slen > prompt.len or slen <= best_len) continue;
+             if (std.mem.eql(u32, snap.tokens, prompt[0..slen])) {
+                 best_len = slen;
+                 best_idx = i;
+@@ -305,15 +305,6 @@ pub const PrefixCache = struct {
+         return best;
+     }
+ 
+-    fn isStrictPrefixOfAnother(self: *const PrefixCache, idx: usize) bool {
+-        const cand = self.snapshots.items[idx].tokens;
+-        for (self.snapshots.items, 0..) |*other, j| {
+-            if (j == idx or other.tokens.len <= cand.len) continue;
+-            if (std.mem.eql(u32, other.tokens[0..cand.len], cand)) return true;
+-        }
+-        return false;
+-    }
+-
+     fn pickVictim(self: *const PrefixCache, incoming_is_short: bool) ?usize {
+         if (self.snapshots.items.len == 0) return null;
+         if (incoming_is_short) return self.pickLruShort();
+@@ -324,12 +315,10 @@ pub const PrefixCache = struct {
+         var best_seq: u64 = std.math.maxInt(u64);
+         var best_idx: ?usize = null;
+         for (self.snapshots.items, 0..) |*s, i| {
+-            const tier: u8 = if (s.kind == .periodic)
+-                0
+-            else if (self.isStrictPrefixOfAnother(i))
+-                1
+-            else
+-                2;
++            // Evict intermediate periodic checkpoints before conversation endpoints; otherwise pure LRU so an
++            // active session's prompt_end (needed when clients strip reasoning_content) is never evicted ahead
++            // of older unrelated conversations.
++            const tier: u8 = if (s.kind == .periodic) 0 else 1;
+             if (tier < best_tier or (tier == best_tier and s.last_used_seq < best_seq)) {
+                 best_tier = tier;
+                 best_seq = s.last_used_seq;
+diff --git a/zig/src/families/mistral5/prefix_cache_test.zig b/zig/src/families/mistral5/prefix_cache_test.zig
+index 3e4aef0b..7c569668 100644
+--- a/zig/src/families/mistral5/prefix_cache_test.zig
++++ b/zig/src/families/mistral5/prefix_cache_test.zig
+@@ -117,6 +117,26 @@ test "prefix_cache: OpenCode session retains long conversation across short titl
+     // Req #65: 2160 tokens -> hits Req #64 (2010).
+     const m65 = cache.findBestMatch(seq[0..2160]).?;
+     try std.testing.expectEqual(@as(usize, 2010), m65.cached_len);
++
++    // Exact-length replay of Req #64 (2010 == 2010) -> hits full 2010 tokens with 0 prefill layers!
++    const m64_exact = cache.findBestMatch(seq[0..2010]).?;
++    try std.testing.expectEqual(@as(usize, 2010), m64_exact.cached_len);
++
++    // Hot prompt_end whose gen_end also exists must NOT be evicted ahead of older unrelated conversations.
++    const old_conv = try a.alloc(u32, 300);
++    defer a.free(old_conv);
++    for (old_conv, 0..) |*tok, i| tok.* = @intCast(50000 + i);
++    var cache2 = pc.PrefixCache.init(a, mini_lay);
++    defer cache2.deinit();
++    cache2.max_snapshots = 3;
++    cache2.short_threshold = 100;
++    try std.testing.expect(try cache2.insertSnapshot(try makeDummySnapshot(a, mini_lay, old_conv, .gen_end)));
++    try std.testing.expect(try cache2.insertSnapshot(try makeDummySnapshot(a, mini_lay, seq[0..500], .prompt_end)));
++    try std.testing.expect(try cache2.insertSnapshot(try makeDummySnapshot(a, mini_lay, seq[0..540], .gen_end)));
++    // Touch prompt_end (replay), then insert another gen_end -> must evict old_conv, NOT seq[0..500]!
++    try std.testing.expectEqual(@as(usize, 500), cache2.findBestMatch(seq[0..500]).?.cached_len);
++    try std.testing.expect(try cache2.insertSnapshot(try makeDummySnapshot(a, mini_lay, seq[0..541], .gen_end)));
++    try std.testing.expectEqual(@as(usize, 500), cache2.findBestMatch(seq[0..500]).?.cached_len);
+ }
+ 
+ test "prefix_cache: bit-exact 0-drift greedy parity between cold prefill and GDP+MQA snapshot restore" {
+diff --git a/zig/src/families/mistral5/server.zig b/zig/src/families/mistral5/server.zig
+index 977e6616..3f29ecab 100644
+--- a/zig/src/families/mistral5/server.zig
++++ b/zig/src/families/mistral5/server.zig
+@@ -362,6 +362,7 @@ fn handleCompletions(
+     const can_cache = (vis_batch == null);
+     const pf_t0 = std.Io.Clock.awake.now(io);
+     var cached_pt: usize = 0;
++    var next_tok: u32 = 0;
+ 
+     {
+         shared.gpu_mu.lockUncancelable(io);
+@@ -369,12 +370,18 @@ fn handleCompletions(
+         if (can_cache) {
+             if (shared.prefix_cache.findBestMatch(in_ids)) |match| {
+                 const snap = &shared.prefix_cache.snapshots.items[match.index];
++                const exact_hit = (match.cached_len == in_ids.len);
+                 const want_mtp: u32 = if (use_mtp) snap.mtp_kv_len else 0;
+                 const reuse_gpu_kv = shared.slot_kv[slot].matchesPrefix(snap.tokens, want_mtp);
+-                try eng.restorePrefixSnapshot(shared.prefix_cache.layout, slot, snap, reuse_gpu_kv, use_mtp, in_ids[match.cached_len]);
+-                try shared.slot_kv[slot].setFromSlice(a, snap.tokens, if (use_mtp) @intCast(match.cached_len) else 0);
++                const bridge_tok: ?u32 = if (exact_hit) null else in_ids[match.cached_len];
++                try eng.restorePrefixSnapshot(shared.prefix_cache.layout, slot, snap, reuse_gpu_kv, use_mtp, bridge_tok);
++                const restored_mtp_len: u32 = if (!use_mtp) 0 else if (exact_hit) snap.mtp_kv_len else @intCast(match.cached_len);
++                try shared.slot_kv[slot].setFromSlice(a, snap.tokens, restored_mtp_len);
+                 cached_pt = match.cached_len;
+                 shared.prefix_cache.recordMatchOutcome(cached_pt, reuse_gpu_kv);
++                if (exact_hit) {
++                    next_tok = try eng.sampleFromNormBuf(temperature, top_p, min_p, rng);
++                }
+             } else {
+                 try eng.resetSlot(slot);
+                 shared.slot_kv[slot].clear();
+@@ -387,7 +394,6 @@ fn handleCompletions(
+     }
+ 
+     var pos: u32 = @intCast(cached_pt);
+-    var next_tok: u32 = 0;
+     const chunk_cap: usize = loader_mod.prefill_max_batch;
+     var off: usize = cached_pt;
+     const ckpt_stride = shared.prefix_cache.checkpoint_stride;
+@@ -570,5 +576,5 @@ fn handleCompletions(
+         });
+     }
+ 
+-    return server_chat.sendCompletionResponse(a, fd, req_id, created, shared.model_name, is_chat, stream, finish_reason, in_ids.len, comp_tokens, &parser);
++    return server_chat.sendCompletionResponse(a, fd, req_id, created, shared.model_name, is_chat, stream, finish_reason, in_ids.len, cached_pt, comp_tokens, &parser);
+ }
+diff --git a/zig/src/families/mistral5/server_chat.zig b/zig/src/families/mistral5/server_chat.zig
+index 5259c820..a2f4d424 100644
+--- a/zig/src/families/mistral5/server_chat.zig
++++ b/zig/src/families/mistral5/server_chat.zig
+@@ -151,6 +151,7 @@ pub fn sendCompletionResponse(
+     stream: bool,
+     finish_reason: []const u8,
+     prompt_tokens: usize,
++    cached_tokens: usize,
+     comp_tokens: u32,
+     parser: *const chat_mod.OutputParser,
+ ) !void {
+@@ -159,8 +160,8 @@ pub fn sendCompletionResponse(
+         const id_prefix = if (is_chat) "chatcmpl" else "cmpl";
+         const done = try std.fmt.allocPrint(
+             a,
+-            "data: {{\"id\":\"{s}-{d}\",\"object\":\"{s}\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n\ndata: [DONE]\n\n",
+-            .{ id_prefix, req_id, obj_type, created, model_name, finish_reason, prompt_tokens, comp_tokens, prompt_tokens + comp_tokens },
++            "data: {{\"id\":\"{s}-{d}\",\"object\":\"{s}\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}\n\ndata: [DONE]\n\n",
++            .{ id_prefix, req_id, obj_type, created, model_name, finish_reason, prompt_tokens, comp_tokens, prompt_tokens + comp_tokens, cached_tokens },
+         );
+         defer a.free(done);
+         return http.writeAll(fd, done);
+@@ -195,7 +196,7 @@ pub fn sendCompletionResponse(
+             }
+             try resp.append(a, ']');
+         }
+-        const tail = try std.fmt.allocPrint(a, "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}", .{ finish_reason, prompt_tokens, comp_tokens, prompt_tokens + comp_tokens });
++        const tail = try std.fmt.allocPrint(a, "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}", .{ finish_reason, prompt_tokens, comp_tokens, prompt_tokens + comp_tokens, cached_tokens });
+         defer a.free(tail);
+         try resp.appendSlice(a, tail);
+     } else {
+@@ -203,7 +204,7 @@ pub fn sendCompletionResponse(
+         defer a.free(hdr);
+         try resp.appendSlice(a, hdr);
+         try http.appendJsonEscaped(a, &resp, parser.content.items);
+-        const tail = try std.fmt.allocPrint(a, ",\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}", .{ finish_reason, prompt_tokens, comp_tokens, prompt_tokens + comp_tokens });
++        const tail = try std.fmt.allocPrint(a, ",\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}", .{ finish_reason, prompt_tokens, comp_tokens, prompt_tokens + comp_tokens, cached_tokens });
+         defer a.free(tail);
+         try resp.appendSlice(a, tail);
+     }

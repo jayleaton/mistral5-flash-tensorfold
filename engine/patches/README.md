@@ -1,7 +1,7 @@
 # TensorFold `mistral5` Engine Patch Series
 
 Applies cleanly on top of `ashhart/TensorFold` commit `454e9fb76a06e76f90aaf66ec5c1cf4f38935535`
-to produce the pinned git tree `cc1f3ae43dc41131eb3ac6bf045094e0e4d45f18`.
+to produce the pinned git tree `5539b3d7eaa7f31e9eb6a244c7bdffa3050e1066`.
 
 ## Series contents
 
@@ -26,5 +26,13 @@ to produce the pinned git tree `cc1f3ae43dc41131eb3ac6bf045094e0e4d45f18`.
    `[ARGS]=32`, `[CALL_ID]=33`, `[MODEL_SETTINGS]=36/37`), `InstructTokenizerV15` prompt
    formatting, `OutputParser` with UTF-8 carry buffering and streaming/batch `[TOOL_CALLS]`/`[ARGS]`
    extraction, `tool_choice` modes (`auto`/`required`/`none`/named), and chunked HTTP support.
+6. `0006-mistral5-KV-GDP-3-prefix-caching-and-batched-Tensor-.patch` — Exact FP32 GDP-3 +
+   FP8 MQA/MTP KV prefix caching (`PrefixCache`, GPU KV reuse, host RAM restore, side-request
+   protection), 1024-row batched Tensor-Core prefill (`mistral5_exl3_pfdense.cu`,
+   `mistral5_prefill_ops.cu`, `mistral5_gdp.cu` WY prefill, `0 B` spills on `sm_120`), and
+   `/metrics` prefix-cache counters.
+7. `0007-mistral5-exact-replay-prefix-cache-hit-cached_tokens.patch` — Exact-length prompt
+   replay prefix cache hits via `last_norm_hidden` (zero prefill layers), OpenAI-standard
+   `usage.prompt_tokens_details.cached_tokens`, and LRU `prompt_end` retention under cache pressure.
 
 Both `recipes/rtx6000maxq-x1` and `recipes/gb10-x1` reference this directory via `patches -> ../../engine/patches` and `[engine.cuda].series = ["patches"]`.
