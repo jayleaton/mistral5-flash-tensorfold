@@ -131,6 +131,15 @@ passes = 8
 concurrency = [1, 2, 4, 8, 16]
 prefill_depths = [2000, 8000, 16000, 32000, 64000, 131072]
 
+[readiness]
+max_tokens = 512
+require_parallel_tools = true
+prefix_tokens = 6144
+warm_ttft_ratio_max = 0.5
+depths = [2048, 8192, 16384, 32768]
+min_tdp_pct = 50.0
+max_prefill_drop_ratio = 2.5
+
 [soak]
 minutes = 30
 workers = 4

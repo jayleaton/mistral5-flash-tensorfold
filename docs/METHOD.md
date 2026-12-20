@@ -33,6 +33,10 @@ Both `recipes/rtx6000maxq-x1` and `recipes/gb10-x1` share one unified quantizati
   - `dom6` (assistant-turn mask): served KL `<= 0.030` (target `<= 0.025`), per-domain reporting including multilingual and tool calls.
   - Task parity: GSM8K, AIME24/25, 12-item tool-calling chains, long-context needle (`32K`/`128K`), reasoning effort (`low`/`high`/`max`).
   - Exactness: `100%` greedy (`T=0`) token-hash parity between MTP3 and plain decode, and batched vs solo.
+  - Default Live Readiness Checks (`recipe readiness` / `bench/run_readiness.sh` / `bench/opencode_tool_tests.py`):
+    1. **Tool-Calling & Coding-Agent Readiness (`tool_call`):** Direct `/v1/chat/completions` matrix across both `stream: false` and `stream: true` (typed single call, multi-turn `role=tool` round-trip, parallel multi-tool round-trip, multiline patch JSON args, `tool_choice` `auto`/`required`/`none` + plain chat, zero leaked Tekken v15 control tokens), plus optional real `opencode run` 3-task coding smoke (`read`, `write`+`pytest`, `grep`/`edit`/`pytest` bug-fix loop).
+    2. **Multi-Turn Prefix Cache Check (`prefix_cache`):** 6K shared-prefix Turn 1 -> +200-token Turn 2 -> interleaved unrelated side-request -> +200-token Turn 3; fails if warm TTFT > `0.5x` cold TTFT or if the side-request evicts the main conversation prefix.
+    3. **Cold Prefill Utilization & Telemetry Check (`prefill_utilization`):** Cold prefill sweep (`2K`, `8K`, `16K`, `32K`) with concurrent GPU telemetry (`nvidia-smi` / `rocm-smi` power draw, TDP %, util %, steady VRAM, SM clocks) and `/metrics` MTP3 acceptance rate; fails on `<50%` TDP at `>=80%` GPU util (catching launch-bound/unbatched prefill) or `>2.5x` prefill `tok/s` drop across depth.
 - **Benchmarks (measured-pending):**
   - `recipe roofline-probe` on the 300 W RTX PRO 6000 Max-Q card before publishing `% of roof`.
   - Two-phase BetterBench 0.6.1 (`bench/run_betterbench.sh`: `--decode --prefill` then `--concurrency` + `bench/merge_betterbench.py`) at `--max-model-len 460800`, `concurrency = [1, 2, 4, 8, 16]`, `prefill_depths = [2000, 8000, 16000, 32000, 64000, 131072]`.

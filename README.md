@@ -35,6 +35,7 @@ All throughput numbers below are analytical bandwidth/compute estimates prior to
 - [recipes/gb10-x1/recipe.toml](recipes/gb10-x1/recipe.toml) — Schema-2 recipe for 1x DGX Spark GB10 sharing the exact same `exl3-tiered` quant format.
 - [scripts/vision/pixtral_sidecar.py](scripts/vision/pixtral_sidecar.py) — Apache-2.0 CPU-default on-demand Pixtral 30-layer vision encoder sidecar (`0 GiB` steady-state GPU VRAM).
 - [bench/bb-config.json](bench/bb-config.json), [bench/run_betterbench.sh](bench/run_betterbench.sh), [bench/merge_betterbench.py](bench/merge_betterbench.py) — Two-phase BetterBench 0.6.1 runner (`--decode --prefill` + `--concurrency` + JSON merge).
+- [bench/run_readiness.sh](bench/run_readiness.sh), [bench/opencode_tool_tests.py](bench/opencode_tool_tests.py) — Default live readiness checks (`tool_call` stream + non-stream matrix & optional `opencode run` 3-task smoke, multi-turn `prefix_cache` reuse & side-request retention, and `prefill_utilization` cold depth sweep with GPU TDP%/util telemetry & MTP3 acceptance).
 - [scripts/check-public.sh](scripts/check-public.sh), [scripts/check_secrets.py](scripts/check_secrets.py), [scripts/safe_exec.py](scripts/safe_exec.py) — Public hygiene and secret scanner.
 - [docs/METHOD.md](docs/METHOD.md), [docs/GAP.md](docs/GAP.md), [docs/FIELD.md](docs/FIELD.md), [docs/LICENSING.md](docs/LICENSING.md), [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md), [docs/VISION.md](docs/VISION.md) — Engineering methodology, field scan, engine/quant gaps, licensing, and vision protocol documentation.
 
@@ -44,9 +45,15 @@ All throughput numbers below are analytical bandwidth/compute estimates prior to
 # 1. Public hygiene & secrets check
 ./scripts/check-public.sh
 
-# 2. Validate recipes, hardware profile, vision sidecar, and BetterBench merge logic
+# 2. Validate recipes, hardware profile, vision sidecar, BetterBench merge, and default readiness checks
 PYTHONPATH=/path/to/tensorfold-recipe-kit/kit:/path/to/tensorfold-recipe-kit/testkit/src \
     pytest -q
+
+# 3. Run offline mock readiness & OpenCode tool-calling harness
+PYTHONPATH=/path/to/tensorfold-recipe-kit/kit:/path/to/tensorfold-recipe-kit/testkit/src \
+    MOCK=1 ./bench/run_readiness.sh
+PYTHONPATH=/path/to/tensorfold-recipe-kit/kit:/path/to/tensorfold-recipe-kit/testkit/src \
+    python3 bench/opencode_tool_tests.py --mock
 ```
 
 ## Licensing

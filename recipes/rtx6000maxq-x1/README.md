@@ -17,3 +17,4 @@ _No verified receipts yet._
 - **Unified quant:** Reuses the exact same `exl3-tiered` pack as `recipes/gb10-x1` (hybrid VRAM + pinned Host-RAM hot-tail tiering for the cold routed experts).
 - **Sampling:** Mistral recommended `temperature = 1.0`, `top_p = 1.0`, `min_p = 0.005` (and deterministic greedy `T = 0` for gates).
 - **Vision:** Enabled by default via [../../scripts/vision/pixtral_sidecar.py](../../scripts/vision/pixtral_sidecar.py) (`--device cpu`, `0 GiB` steady-state GPU VRAM).
+- **Default Readiness Checks:** Configured under `[readiness]` (`recipe readiness` / [../../bench/run_readiness.sh](../../bench/run_readiness.sh) / [../../bench/opencode_tool_tests.py](../../bench/opencode_tool_tests.py)): streaming + non-streaming tool-call matrix (+ optional `opencode run` smoke), multi-turn prefix-cache & side-request retention, and `2K–32K` cold prefill GPU TDP%/utilization & MTP3 acceptance telemetry.
