@@ -1,0 +1,1395 @@
+From 952a769e9a0d5bd80a15f2c1a9a5fe340f4dccb5 Mon Sep 17 00:00:00 2001
+From: Jay Leaton <58495321+jayleaton@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 09:56:55 +0700
+Subject: [PATCH] mistral5: Tekken v15 tool-calling, streaming SSE tool deltas,
+ and UTF-8 carry buffer
+
+Fix Mistral Tekken v15 special token IDs and add full OpenAI/OpenCode tool calling:
+- Correct Special IDs in chat.zig to match tekken.json ([AVAILABLE_TOOLS]=5, [/AVAILABLE_TOOLS]=6, [TOOL_RESULTS]=7, [/TOOL_RESULTS]=8, [TOOL_CALLS]=9, [ARGS]=32, [CALL_ID]=33, [MODEL_SETTINGS]=36/37).
+- Format [AVAILABLE_TOOLS], [MODEL_SETTINGS] (reasoning_effort), assistant tool_calls ([TOOL_CALLS]name[ARGS]json), and tool results ([TOOL_RESULTS]...[/TOOL_RESULTS]) per InstructTokenizerV15.
+- Add OutputParser with UTF-8 carry buffering, [THINK]/[/THINK] separation, [TOOL_CALLS]/[ARGS] streaming SSE deltas and batch extraction, tool_choice (auto/required/none/named), and chunked HTTP body support.
+---
+ zig/src/families/mistral5/chat.zig   | 541 +++++++++++++++++++++++++-
+ zig/src/families/mistral5/server.zig | 560 +++++++++++++++++++++------
+ 2 files changed, 984 insertions(+), 117 deletions(-)
+
+diff --git a/zig/src/families/mistral5/chat.zig b/zig/src/families/mistral5/chat.zig
+index 8e387b08..07cb3625 100644
+--- a/zig/src/families/mistral5/chat.zig
++++ b/zig/src/families/mistral5/chat.zig
+@@ -1,4 +1,4 @@
+-//! Mistral Tekken v15 chat prompt formatter, Pixtral image span emitter, and [THINK]/[/THINK] parser.
++//! Mistral Tekken v15 chat prompt formatter, Pixtral image span emitter, [THINK]/[/THINK], and [TOOL_CALLS]/[ARGS] parser.
+ const std = @import("std");
+ const tekken = @import("tekken");
+ const Allocator = std.mem.Allocator;
+@@ -9,16 +9,27 @@ pub const Special = struct {
+     pub const eos: u32 = 2;
+     pub const inst: u32 = 3;
+     pub const inst_end: u32 = 4;
+-    pub const tool_calls: u32 = 5;
+-    pub const tool_results: u32 = 6;
+-    pub const tool_results_end: u32 = 7;
++    pub const available_tools: u32 = 5;
++    pub const available_tools_end: u32 = 6;
++    pub const tool_results: u32 = 7;
++    pub const tool_results_end: u32 = 8;
++    pub const tool_calls: u32 = 9;
+     pub const image: u32 = 10;
++    pub const pad: u32 = 11;
+     pub const image_break: u32 = 12;
+     pub const image_end: u32 = 13;
++    pub const prefix: u32 = 14;
++    pub const middle: u32 = 15;
++    pub const suffix: u32 = 16;
+     pub const system: u32 = 17;
+     pub const system_end: u32 = 18;
++    pub const tool_content: u32 = 19;
++    pub const args: u32 = 32;
++    pub const call_id: u32 = 33;
+     pub const think: u32 = 34;
+     pub const think_end: u32 = 35;
++    pub const model_settings: u32 = 36;
++    pub const model_settings_end: u32 = 37;
+ };
+ 
+ pub const ImageGrid = struct {
+@@ -31,10 +42,24 @@ pub const ContentPart = union(enum) {
+     image: ImageGrid,
+ };
+ 
++pub const ToolCall = struct {
++    id: []const u8 = "",
++    name: []const u8,
++    arguments: []const u8,
++};
++
+ pub const Message = struct {
+     role: []const u8,
+     content: []const u8 = "",
++    reasoning_content: []const u8 = "",
+     parts: []const ContentPart = &.{},
++    tool_calls: []const ToolCall = &.{},
++    tool_call_id: []const u8 = "",
++};
++
++pub const FormatOptions = struct {
++    tools_json: ?[]const u8 = null,
++    model_settings_json: ?[]const u8 = null,
+ };
+ 
+ /// Appends Pixtral image span tokens: ([IMG] * cols + [IMG_BREAK]) * (rows - 1) + [IMG] * cols + [IMG_END].
+@@ -49,35 +74,101 @@ pub fn appendPixtralImageTokens(a: Allocator, out: *std.ArrayList(u32), grid: Im
+ 
+ /// Encodes OpenAI-format chat messages (text and/or Pixtral image grids) into Tekken v15 token IDs.
+ pub fn formatMessages(a: Allocator, tk: *const tekken.Tekken, messages: []const Message) ![]u32 {
++    return formatMessagesWithOptions(a, tk, messages, .{});
++}
++
++/// Encodes OpenAI-format chat messages plus Tekken v15 [AVAILABLE_TOOLS] and [MODEL_SETTINGS] into token IDs.
++/// Matches mistral_common InstructTokenizerV15:
++/// - [AVAILABLE_TOOLS] ... [/AVAILABLE_TOOLS] and [MODEL_SETTINGS] ... [/MODEL_SETTINGS] precede the first [INST].
++/// - Assistant tool calls: [TOOL_CALLS] name [ARGS] arguments_json (no [CALL_ID] in v13/v15).
++/// - Tool results: [TOOL_RESULTS] content [/TOOL_RESULTS].
++pub fn formatMessagesWithOptions(
++    a: Allocator,
++    tk: *const tekken.Tekken,
++    messages: []const Message,
++    opts: FormatOptions,
++) ![]u32 {
+     var ids: std.ArrayList(u32) = .empty;
+     errdefer ids.deinit(a);
+ 
+     try ids.append(a, Special.bos);
++    var emitted_tools_settings = false;
++
+     for (messages) |m| {
+         if (std.mem.eql(u8, m.role, "system") or std.mem.eql(u8, m.role, "developer")) {
+             try ids.append(a, Special.system);
+             try appendMessageBody(a, tk, &ids, m);
+             try ids.append(a, Special.system_end);
+         } else if (std.mem.eql(u8, m.role, "user")) {
++            if (!emitted_tools_settings) {
++                try appendToolsAndSettings(a, tk, &ids, opts);
++                emitted_tools_settings = true;
++            }
+             try ids.append(a, Special.inst);
+             try appendMessageBody(a, tk, &ids, m);
+             try ids.append(a, Special.inst_end);
+         } else if (std.mem.eql(u8, m.role, "assistant")) {
++            if (m.reasoning_content.len > 0) {
++                try ids.append(a, Special.think);
++                const r_enc = try tk.encode(m.reasoning_content, false);
++                defer a.free(r_enc);
++                try ids.appendSlice(a, r_enc);
++                try ids.append(a, Special.think_end);
++            }
+             try appendMessageBody(a, tk, &ids, m);
++            for (m.tool_calls) |tc| {
++                try ids.append(a, Special.tool_calls);
++                const name_enc = try tk.encode(tc.name, false);
++                defer a.free(name_enc);
++                try ids.appendSlice(a, name_enc);
++                try ids.append(a, Special.args);
++                const args_str = if (tc.arguments.len > 0) tc.arguments else "{}";
++                const args_enc = try tk.encode(args_str, false);
++                defer a.free(args_enc);
++                try ids.appendSlice(a, args_enc);
++            }
+             try ids.append(a, Special.eos);
+         } else if (std.mem.eql(u8, m.role, "tool")) {
+             try ids.append(a, Special.tool_results);
+             try appendMessageBody(a, tk, &ids, m);
+             try ids.append(a, Special.tool_results_end);
+         } else {
++            if (!emitted_tools_settings) {
++                try appendToolsAndSettings(a, tk, &ids, opts);
++                emitted_tools_settings = true;
++            }
+             try ids.append(a, Special.inst);
+             try appendMessageBody(a, tk, &ids, m);
+             try ids.append(a, Special.inst_end);
+         }
+     }
++    if (!emitted_tools_settings) {
++        try appendToolsAndSettings(a, tk, &ids, opts);
++    }
+     return ids.toOwnedSlice(a);
+ }
+ 
++fn appendToolsAndSettings(a: Allocator, tk: *const tekken.Tekken, ids: *std.ArrayList(u32), opts: FormatOptions) !void {
++    if (opts.tools_json) |tj| {
++        if (tj.len > 0) {
++            try ids.append(a, Special.available_tools);
++            const enc = try tk.encode(tj, false);
++            defer a.free(enc);
++            try ids.appendSlice(a, enc);
++            try ids.append(a, Special.available_tools_end);
++        }
++    }
++    if (opts.model_settings_json) |ms| {
++        if (ms.len > 0) {
++            try ids.append(a, Special.model_settings);
++            const enc = try tk.encode(ms, false);
++            defer a.free(enc);
++            try ids.appendSlice(a, enc);
++            try ids.append(a, Special.model_settings_end);
++        }
++    }
++}
++
+ fn appendMessageBody(a: Allocator, tk: *const tekken.Tekken, ids: *std.ArrayList(u32), m: Message) !void {
+     if (m.parts.len > 0) {
+         for (m.parts) |p| {
+@@ -99,6 +190,371 @@ fn appendMessageBody(a: Allocator, tk: *const tekken.Tekken, ids: *std.ArrayList
+     try ids.appendSlice(a, enc);
+ }
+ 
++/// Returns the longest prefix length of `bytes` that ends on a complete UTF-8 codepoint boundary.
++/// Any invalid lead/continuation byte that cannot begin a future valid sequence is included so
++/// streaming never stalls indefinitely.
++pub fn validUtf8PrefixLen(bytes: []const u8) usize {
++    if (bytes.len == 0) return 0;
++    // Check at most the last 3 bytes for an incomplete multi-byte UTF-8 sequence.
++    const max_back = @min(bytes.len, 3);
++    var back: usize = 1;
++    while (back <= max_back) : (back += 1) {
++        const idx = bytes.len - back;
++        const b = bytes[idx];
++        if (b < 0x80) return bytes.len; // ASCII ends cleanly
++        if ((b & 0xC0) == 0x80) continue; // continuation byte, keep scanning back for lead
++        const expected: usize = if ((b & 0xE0) == 0xC0)
++            2
++        else if ((b & 0xF0) == 0xE0)
++            3
++        else if ((b & 0xF8) == 0xF0)
++            4
++        else
++            return bytes.len; // invalid lead byte, don't hold
++        if (back < expected) {
++            return idx; // hold the incomplete trailing sequence
++        }
++        return bytes.len;
++    }
++    return bytes.len;
++}
++
++pub const ParsedToolCall = struct {
++    id: []u8,
++    name: []u8,
++    arguments: []u8,
++
++    pub fn deinit(self: *ParsedToolCall, a: Allocator) void {
++        a.free(self.id);
++        a.free(self.name);
++        a.free(self.arguments);
++    }
++};
++
++pub const StreamEvent = union(enum) {
++    content: []const u8,
++    reasoning: []const u8,
++    tool_call_start: struct {
++        index: usize,
++        id: []const u8,
++        name: []const u8,
++    },
++    tool_call_args: struct {
++        index: usize,
++        delta: []const u8,
++    },
++};
++
++/// Streaming and batch parser for Mistral Tekken v15 generated tokens:
++/// separates [THINK]...[/THINK] reasoning, normal content, and [TOOL_CALLS]name([CALL_ID]id)?[ARGS]json tool calls.
++pub const OutputParser = struct {
++    const State = enum {
++        text,
++        think,
++        tool_name,
++        tool_call_id,
++        tool_args,
++    };
++
++    a: Allocator,
++    req_id: u64,
++    is_chat: bool,
++    allow_tools: bool,
++    state: State = .text,
++    utf8_buf: std.ArrayList(u8) = .empty,
++    content: std.ArrayList(u8) = .empty,
++    reasoning: std.ArrayList(u8) = .empty,
++    tool_calls: std.ArrayList(ParsedToolCall) = .empty,
++
++    cur_name: std.ArrayList(u8) = .empty,
++    cur_call_id: std.ArrayList(u8) = .empty,
++    cur_args: std.ArrayList(u8) = .empty,
++    cur_emitted_start: bool = false,
++    cur_tool_index: usize = 0,
++    emitted_tool_calls: usize = 0,
++
++    pub fn init(a: Allocator, req_id: u64, is_chat: bool, allow_tools: bool) OutputParser {
++        return .{
++            .a = a,
++            .req_id = req_id,
++            .is_chat = is_chat,
++            .allow_tools = allow_tools,
++        };
++    }
++
++    pub fn deinit(self: *OutputParser) void {
++        self.utf8_buf.deinit(self.a);
++        self.content.deinit(self.a);
++        self.reasoning.deinit(self.a);
++        for (self.tool_calls.items) |*tc| tc.deinit(self.a);
++        self.tool_calls.deinit(self.a);
++        self.cur_name.deinit(self.a);
++        self.cur_call_id.deinit(self.a);
++        self.cur_args.deinit(self.a);
++    }
++
++    pub fn hasToolCalls(self: *const OutputParser) bool {
++        return self.emitted_tool_calls > 0 or self.tool_calls.items.len > 0;
++    }
++
++    pub fn feedToken(self: *OutputParser, tk: *const tekken.Tekken, tok_id: u32, ctx: anytype, onEvent: anytype) !void {
++        if (self.is_chat) {
++            if (tok_id == Special.think) {
++                try self.flushUtf8(true, ctx, onEvent);
++                if (self.state == .text) self.state = .think;
++                return;
++            }
++            if (tok_id == Special.think_end) {
++                try self.flushUtf8(true, ctx, onEvent);
++                if (self.state == .think) self.state = .text;
++                return;
++            }
++            if (tok_id == Special.tool_calls) {
++                try self.flushUtf8(true, ctx, onEvent);
++                if (self.state == .tool_name or self.state == .tool_call_id or self.state == .tool_args) {
++                    try self.finalizeCurrentToolCall(ctx, onEvent);
++                }
++                self.cur_name.clearRetainingCapacity();
++                self.cur_call_id.clearRetainingCapacity();
++                self.cur_args.clearRetainingCapacity();
++                self.cur_emitted_start = false;
++                self.state = .tool_name;
++                return;
++            }
++            if (tok_id == Special.call_id) {
++                if (self.state == .tool_name) {
++                    self.state = .tool_call_id;
++                    return;
++                }
++            }
++            if (tok_id == Special.args) {
++                if (self.state == .tool_name or self.state == .tool_call_id) {
++                    try self.startCurrentToolCall(ctx, onEvent);
++                    self.state = .tool_args;
++                    return;
++                }
++            }
++            // Suppress any other control/special tokens so they never leak into output.
++            if (tok_id < tk.num_special_tokens) return;
++        }
++
++        const single = [_]u32{tok_id};
++        const piece = try tk.decode(&single, true);
++        defer self.a.free(piece);
++        if (piece.len == 0) return;
++
++        switch (self.state) {
++            .text, .think, .tool_args => {
++                try self.utf8_buf.appendSlice(self.a, piece);
++                try self.flushUtf8(false, ctx, onEvent);
++            },
++            .tool_name => {
++                try self.cur_name.appendSlice(self.a, piece);
++            },
++            .tool_call_id => {
++                try self.cur_call_id.appendSlice(self.a, piece);
++            },
++        }
++    }
++
++    pub fn finish(self: *OutputParser, ctx: anytype, onEvent: anytype) !void {
++        try self.flushUtf8(true, ctx, onEvent);
++        if (self.state == .tool_name or self.state == .tool_call_id or self.state == .tool_args) {
++            try self.finalizeCurrentToolCall(ctx, onEvent);
++        }
++        self.state = .text;
++    }
++
++    fn flushUtf8(self: *OutputParser, force_all: bool, ctx: anytype, onEvent: anytype) !void {
++        if (self.utf8_buf.items.len == 0) return;
++        const emit_len = if (force_all) self.utf8_buf.items.len else validUtf8PrefixLen(self.utf8_buf.items);
++        if (emit_len == 0) return;
++        const slice = self.utf8_buf.items[0..emit_len];
++        switch (self.state) {
++            .text => {
++                try self.content.appendSlice(self.a, slice);
++                try onEvent(ctx, StreamEvent{ .content = slice });
++            },
++            .think => {
++                try self.reasoning.appendSlice(self.a, slice);
++                try onEvent(ctx, StreamEvent{ .reasoning = slice });
++            },
++            .tool_args => {
++                try self.cur_args.appendSlice(self.a, slice);
++                if (self.allow_tools and self.cur_emitted_start) {
++                    try onEvent(ctx, StreamEvent{ .tool_call_args = .{
++                        .index = self.cur_tool_index,
++                        .delta = slice,
++                    } });
++                }
++            },
++            .tool_name, .tool_call_id => {},
++        }
++        const rem = self.utf8_buf.items.len - emit_len;
++        if (rem > 0) {
++            std.mem.copyForwards(u8, self.utf8_buf.items[0..rem], self.utf8_buf.items[emit_len..]);
++        }
++        self.utf8_buf.shrinkRetainingCapacity(rem);
++    }
++
++    fn makeCallId(self: *OutputParser, idx: usize) ![]u8 {
++        const trimmed_id = std.mem.trim(u8, self.cur_call_id.items, " \t\r\n");
++        if (trimmed_id.len > 0) {
++            return self.a.dupe(u8, trimmed_id);
++        }
++        return std.fmt.allocPrint(self.a, "call_{x:0>8}_{d}", .{ self.req_id, idx });
++    }
++
++    fn startCurrentToolCall(self: *OutputParser, ctx: anytype, onEvent: anytype) !void {
++        const trimmed_name = std.mem.trim(u8, self.cur_name.items, " \t\r\n");
++        if (trimmed_name.len == 0 or !self.allow_tools) return;
++        const idx = self.emitted_tool_calls;
++        self.cur_tool_index = idx;
++        self.emitted_tool_calls += 1;
++        self.cur_emitted_start = true;
++        const id_str = try self.makeCallId(idx);
++        defer self.a.free(id_str);
++        try onEvent(ctx, StreamEvent{ .tool_call_start = .{
++            .index = idx,
++            .id = id_str,
++            .name = trimmed_name,
++        } });
++    }
++
++    fn finalizeCurrentToolCall(self: *OutputParser, ctx: anytype, onEvent: anytype) !void {
++        if (!self.allow_tools) {
++            self.cur_name.clearRetainingCapacity();
++            self.cur_call_id.clearRetainingCapacity();
++            self.cur_args.clearRetainingCapacity();
++            self.cur_emitted_start = false;
++            return;
++        }
++        if (self.cur_emitted_start) {
++            const trimmed_name = std.mem.trim(u8, self.cur_name.items, " \t\r\n");
++            const trimmed_args = std.mem.trim(u8, self.cur_args.items, " \t\r\n");
++            const final_args = if (trimmed_args.len > 0) trimmed_args else "{}";
++            const id_owned = try self.makeCallId(self.cur_tool_index);
++            errdefer self.a.free(id_owned);
++            const name_owned = try self.a.dupe(u8, trimmed_name);
++            errdefer self.a.free(name_owned);
++            const args_owned = try self.a.dupe(u8, final_args);
++            try self.tool_calls.append(self.a, .{
++                .id = id_owned,
++                .name = name_owned,
++                .arguments = args_owned,
++            });
++        } else {
++            // Fallback: [TOOL_CALLS] without [ARGS], e.g. legacy JSON array [{"name":...,"arguments":...}]
++            // or inline name{...}.
++            const raw = std.mem.trim(u8, self.cur_name.items, " \t\r\n");
++            if (raw.len > 0) {
++                if (raw[0] == '[') {
++                    try self.parseLegacyJsonArray(raw, ctx, onEvent);
++                } else if (std.mem.indexOfScalar(u8, raw, '{')) |brace| {
++                    const nm = std.mem.trim(u8, raw[0..brace], " \t\r\n");
++                    const ag = std.mem.trim(u8, raw[brace..], " \t\r\n");
++                    if (nm.len > 0) {
++                        try self.emitCompleteToolCall(nm, ag, ctx, onEvent);
++                    }
++                } else {
++                    try self.emitCompleteToolCall(raw, "{}", ctx, onEvent);
++                }
++            }
++        }
++        self.cur_name.clearRetainingCapacity();
++        self.cur_call_id.clearRetainingCapacity();
++        self.cur_args.clearRetainingCapacity();
++        self.cur_emitted_start = false;
++    }
++
++    fn emitCompleteToolCall(self: *OutputParser, name: []const u8, args: []const u8, ctx: anytype, onEvent: anytype) !void {
++        const idx = self.emitted_tool_calls;
++        self.emitted_tool_calls += 1;
++        const id_owned = try std.fmt.allocPrint(self.a, "call_{x:0>8}_{d}", .{ self.req_id, idx });
++        errdefer self.a.free(id_owned);
++        const name_owned = try self.a.dupe(u8, name);
++        errdefer self.a.free(name_owned);
++        const args_owned = try self.a.dupe(u8, if (args.len > 0) args else "{}");
++        try onEvent(ctx, StreamEvent{ .tool_call_start = .{
++            .index = idx,
++            .id = id_owned,
++            .name = name_owned,
++        } });
++        try onEvent(ctx, StreamEvent{ .tool_call_args = .{
++            .index = idx,
++            .delta = args_owned,
++        } });
++        try self.tool_calls.append(self.a, .{
++            .id = id_owned,
++            .name = name_owned,
++            .arguments = args_owned,
++        });
++    }
++
++    fn parseLegacyJsonArray(self: *OutputParser, raw: []const u8, ctx: anytype, onEvent: anytype) !void {
++        const parsed = std.json.parseFromSlice(std.json.Value, self.a, raw, .{}) catch return;
++        defer parsed.deinit();
++        if (parsed.value != .array) return;
++        for (parsed.value.array.items) |item| {
++            if (item != .object) continue;
++            const name_v = item.object.get("name") orelse continue;
++            if (name_v != .string or name_v.string.len == 0) continue;
++            var args_buf: []u8 = undefined;
++            var owned_args = false;
++            if (item.object.get("arguments")) |av| {
++                if (av == .string) {
++                    args_buf = @constCast(av.string);
++                } else {
++                    args_buf = try std.json.Stringify.valueAlloc(self.a, av, .{});
++                    owned_args = true;
++                }
++            } else {
++                args_buf = @constCast("{}");
++            }
++            defer if (owned_args) self.a.free(args_buf);
++            try self.emitCompleteToolCall(name_v.string, args_buf, ctx, onEvent);
++        }
++    }
++};
++
++fn buildTestTekken(a: Allocator) !tekken.Tekken {
++    var buf: std.ArrayList(u8) = .empty;
++    defer buf.deinit(a);
++    try buf.appendSlice(a, "{\"config\":{\"default_num_special_tokens\":40,\"default_vocab_size\":296},\"special_tokens\":[");
++    try buf.appendSlice(a,
++        "{\"rank\":0,\"token_str\":\"<unk>\",\"is_control\":true}," ++
++        "{\"rank\":1,\"token_str\":\"<s>\",\"is_control\":true}," ++
++        "{\"rank\":2,\"token_str\":\"</s>\",\"is_control\":true}," ++
++        "{\"rank\":3,\"token_str\":\"[INST]\",\"is_control\":true}," ++
++        "{\"rank\":4,\"token_str\":\"[/INST]\",\"is_control\":true}," ++
++        "{\"rank\":5,\"token_str\":\"[AVAILABLE_TOOLS]\",\"is_control\":true}," ++
++        "{\"rank\":6,\"token_str\":\"[/AVAILABLE_TOOLS]\",\"is_control\":true}," ++
++        "{\"rank\":7,\"token_str\":\"[TOOL_RESULTS]\",\"is_control\":true}," ++
++        "{\"rank\":8,\"token_str\":\"[/TOOL_RESULTS]\",\"is_control\":true}," ++
++        "{\"rank\":9,\"token_str\":\"[TOOL_CALLS]\",\"is_control\":true}," ++
++        "{\"rank\":10,\"token_str\":\"[IMG]\",\"is_control\":true}," ++
++        "{\"rank\":12,\"token_str\":\"[IMG_BREAK]\",\"is_control\":true}," ++
++        "{\"rank\":13,\"token_str\":\"[IMG_END]\",\"is_control\":true}," ++
++        "{\"rank\":17,\"token_str\":\"[SYSTEM_PROMPT]\",\"is_control\":true}," ++
++        "{\"rank\":18,\"token_str\":\"[/SYSTEM_PROMPT]\",\"is_control\":true}," ++
++        "{\"rank\":32,\"token_str\":\"[ARGS]\",\"is_control\":true}," ++
++        "{\"rank\":33,\"token_str\":\"[CALL_ID]\",\"is_control\":true}," ++
++        "{\"rank\":34,\"token_str\":\"[THINK]\",\"is_control\":false}," ++
++        "{\"rank\":35,\"token_str\":\"[/THINK]\",\"is_control\":false}," ++
++        "{\"rank\":36,\"token_str\":\"[MODEL_SETTINGS]\",\"is_control\":true}," ++
++        "{\"rank\":37,\"token_str\":\"[/MODEL_SETTINGS]\",\"is_control\":true}],\"vocab\":[");
++    for (0..256) |b| {
++        var b64: [4]u8 = undefined;
++        const enc = std.base64.standard.Encoder.encode(&b64, &.{@as(u8, @intCast(b))});
++        const comma: []const u8 = if (b + 1 < 256) "," else "";
++        const entry = try std.fmt.allocPrint(a, "{{\"rank\":{d},\"token_bytes\":\"{s}\"}}{s}", .{ b, enc, comma });
++        defer a.free(entry);
++        try buf.appendSlice(a, entry);
++    }
++    try buf.appendSlice(a, "]}");
++    return tekken.Tekken.parse(a, buf.items);
++}
++
+ test "mistral5 chat: Pixtral image span layout matches Mistral reference" {
+     const a = std.testing.allocator;
+     var ids: std.ArrayList(u32) = .empty;
+@@ -106,3 +562,80 @@ test "mistral5 chat: Pixtral image span layout matches Mistral reference" {
+     try appendPixtralImageTokens(a, &ids, .{ .merged_rows = 2, .merged_cols = 3 });
+     try std.testing.expectEqualSlices(u32, &.{ 10, 10, 10, 12, 10, 10, 10, 13 }, ids.items);
+ }
++
++test "mistral5 chat: Tekken v15 tools, assistant tool_calls, and tool_results token IDs" {
++    const a = std.testing.allocator;
++    var tk = try buildTestTekken(a);
++    defer tk.deinit();
++
++    const tcs = [_]ToolCall{.{ .id = "call_1", .name = "add", .arguments = "{\"a\":1}" }};
++    const msgs = [_]Message{
++        .{ .role = "system", .content = "S" },
++        .{ .role = "user", .content = "U" },
++        .{ .role = "assistant", .tool_calls = &tcs },
++        .{ .role = "tool", .content = "2", .tool_call_id = "call_1" },
++    };
++    const ids = try formatMessagesWithOptions(a, &tk, &msgs, .{
++        .tools_json = "[{\"type\":\"function\"}]",
++    });
++    defer a.free(ids);
++
++    // Must start with BOS, [SYSTEM_PROMPT] S [/SYSTEM_PROMPT], [AVAILABLE_TOOLS] ... [/AVAILABLE_TOOLS], [INST] U [/INST],
++    // [TOOL_CALLS] add [ARGS] {"a":1} </s>, [TOOL_RESULTS] 2 [/TOOL_RESULTS].
++    try std.testing.expectEqual(Special.bos, ids[0]);
++    try std.testing.expectEqual(Special.system, ids[1]);
++    try std.testing.expect(std.mem.indexOfScalar(u32, ids, Special.available_tools) != null);
++    try std.testing.expect(std.mem.indexOfScalar(u32, ids, Special.available_tools_end) != null);
++    try std.testing.expect(std.mem.indexOfScalar(u32, ids, Special.tool_calls) != null);
++    try std.testing.expect(std.mem.indexOfScalar(u32, ids, Special.args) != null);
++    try std.testing.expect(std.mem.indexOfScalar(u32, ids, Special.tool_results) != null);
++    try std.testing.expect(std.mem.indexOfScalar(u32, ids, Special.tool_results_end) != null);
++    // V15 must NOT emit [CALL_ID] in assistant tool calls.
++    try std.testing.expect(std.mem.indexOfScalar(u32, ids, Special.call_id) == null);
++}
++
++test "mistral5 chat: OutputParser parses think + parallel tool calls + UTF-8 chunks" {
++    const a = std.testing.allocator;
++    var tk = try buildTestTekken(a);
++    defer tk.deinit();
++
++    var parser = OutputParser.init(a, 42, true, true);
++    defer parser.deinit();
++
++    const Counter = struct {
++        starts: usize = 0,
++        arg_bytes: usize = 0,
++        reason_bytes: usize = 0,
++        content_bytes: usize = 0,
++        fn cb(self: *@This(), ev: StreamEvent) !void {
++            switch (ev) {
++                .content => |s| self.content_bytes += s.len,
++                .reasoning => |s| self.reason_bytes += s.len,
++                .tool_call_start => self.starts += 1,
++                .tool_call_args => |d| self.arg_bytes += d.delta.len,
++            }
++        }
++    };
++    var ctr = Counter{};
++
++    const seq = try tk.encode(
++        "[THINK]plan[/THINK][TOOL_CALLS]read[ARGS]{\"path\":\"/tmp/a.py\"}[TOOL_CALLS]bash[ARGS]{\"cmd\":\"echo — ok\"}",
++        true,
++    );
++    defer a.free(seq);
++
++    for (seq) |tok| {
++        try parser.feedToken(&tk, tok, &ctr, Counter.cb);
++    }
++    try parser.finish(&ctr, Counter.cb);
++
++    try std.testing.expectEqualStrings("plan", parser.reasoning.items);
++    try std.testing.expectEqualStrings("", parser.content.items);
++    try std.testing.expectEqual(@as(usize, 2), parser.tool_calls.items.len);
++    try std.testing.expectEqualStrings("read", parser.tool_calls.items[0].name);
++    try std.testing.expectEqualStrings("{\"path\":\"/tmp/a.py\"}", parser.tool_calls.items[0].arguments);
++    try std.testing.expectEqualStrings("bash", parser.tool_calls.items[1].name);
++    try std.testing.expectEqualStrings("{\"cmd\":\"echo — ok\"}", parser.tool_calls.items[1].arguments);
++    try std.testing.expectEqual(@as(usize, 2), ctr.starts);
++    try std.testing.expectEqual(@as(usize, 0), ctr.content_bytes);
++}
+diff --git a/zig/src/families/mistral5/server.zig b/zig/src/families/mistral5/server.zig
+index b4b95237..533e6d40 100644
+--- a/zig/src/families/mistral5/server.zig
++++ b/zig/src/families/mistral5/server.zig
+@@ -1,4 +1,4 @@
+-//! OpenAI-compatible HTTP/1.1 inference server for Mistral 5 Flash (450K/stream, Pixtral vision sidecar, MTP3).
++//! OpenAI-compatible HTTP/1.1 inference server for Mistral 5 Flash (450K/stream, Pixtral vision sidecar, MTP3, Tekken v15 tools).
+ const std = @import("std");
+ const engine_mod = @import("cuda_engine.zig");
+ const steps_mod = @import("cuda_steps.zig");
+@@ -217,12 +217,26 @@ fn writeAll(fd: c_int, data: []const u8) !void {
+     }
+ }
+ 
+-fn readHttpRequest(a: Allocator, fd: c_int) ![]u8 {
++const HttpRequest = struct {
++    raw: []u8,
++    body_owned: ?[]u8 = null,
++    method: []const u8,
++    path: []const u8,
++    body: []const u8,
++
++    fn deinit(self: *HttpRequest, a: Allocator) void {
++        if (self.body_owned) |b| a.free(b);
++        a.free(self.raw);
++    }
++};
++
++fn readHttpRequest(a: Allocator, fd: c_int) !?HttpRequest {
+     var buf: std.ArrayList(u8) = .empty;
+     errdefer buf.deinit(a);
+     var tmp: [8192]u8 = undefined;
+     var header_end: ?usize = null;
+     var content_len: usize = 0;
++    var is_chunked = false;
+ 
+     while (true) {
+         const n = c.read(fd, &tmp, tmp.len);
+@@ -231,15 +245,61 @@ fn readHttpRequest(a: Allocator, fd: c_int) ![]u8 {
+         if (header_end == null) {
+             if (std.mem.indexOf(u8, buf.items, "\r\n\r\n")) |idx| {
+                 header_end = idx + 4;
+-                content_len = parseContentLength(buf.items[0..idx]);
++                const hdrs = buf.items[0..idx];
++                content_len = parseContentLength(hdrs);
++                is_chunked = hasChunkedTransferEncoding(hdrs);
+             }
+         }
+         if (header_end) |he| {
+-            if (buf.items.len >= he + content_len) break;
++            if (is_chunked) {
++                if (std.mem.indexOf(u8, buf.items[he..], "0\r\n\r\n") != null) break;
++            } else if (buf.items.len >= he + content_len) {
++                break;
++            }
+         }
+         if (buf.items.len > 64 * 1024 * 1024) return error.RequestTooLarge;
+     }
+-    return buf.toOwnedSlice(a);
++    const raw = try buf.toOwnedSlice(a);
++    errdefer a.free(raw);
++    if (raw.len == 0) {
++        a.free(raw);
++        return null;
++    }
++    const line_end = std.mem.indexOf(u8, raw, "\r\n") orelse {
++        a.free(raw);
++        return null;
++    };
++    const req_line = raw[0..line_end];
++    var parts = std.mem.splitScalar(u8, req_line, ' ');
++    const method = parts.next() orelse {
++        a.free(raw);
++        return null;
++    };
++    const path_raw = parts.next() orelse {
++        a.free(raw);
++        return null;
++    };
++    const path = if (std.mem.indexOfScalar(u8, path_raw, '?')) |q| path_raw[0..q] else path_raw;
++    const he = header_end orelse raw.len;
++    const raw_body = if (he <= raw.len) raw[he..] else "";
++
++    if (is_chunked) {
++        const decoded = try decodeChunkedBody(a, raw_body);
++        return HttpRequest{
++            .raw = raw,
++            .body_owned = decoded,
++            .method = method,
++            .path = path,
++            .body = decoded,
++        };
++    }
++    const body_slice = if (content_len > 0 and raw_body.len > content_len) raw_body[0..content_len] else raw_body;
++    return HttpRequest{
++        .raw = raw,
++        .method = method,
++        .path = path,
++        .body = body_slice,
++    };
+ }
+ 
+ fn parseContentLength(headers: []const u8) usize {
+@@ -253,10 +313,49 @@ fn parseContentLength(headers: []const u8) usize {
+     return 0;
+ }
+ 
++fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
++    if (needle.len == 0 or needle.len > haystack.len) return false;
++    var i: usize = 0;
++    while (i + needle.len <= haystack.len) : (i += 1) {
++        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
++    }
++    return false;
++}
++
++fn hasChunkedTransferEncoding(headers: []const u8) bool {
++    var it = std.mem.splitSequence(u8, headers, "\r\n");
++    while (it.next()) |line| {
++        if (line.len > 18 and std.ascii.eqlIgnoreCase(line[0..18], "transfer-encoding:")) {
++            const val = std.mem.trim(u8, line[18..], " \t");
++            if (containsIgnoreCase(val, "chunked")) return true;
++        }
++    }
++    return false;
++}
++
++fn decodeChunkedBody(a: Allocator, raw: []const u8) ![]u8 {
++    var out: std.ArrayList(u8) = .empty;
++    errdefer out.deinit(a);
++    var i: usize = 0;
++    while (i < raw.len) {
++        const crlf = std.mem.indexOfPos(u8, raw, i, "\r\n") orelse break;
++        const size_line = std.mem.trim(u8, raw[i..crlf], " \t");
++        const semi = std.mem.indexOfScalar(u8, size_line, ';') orelse size_line.len;
++        const sz = std.fmt.parseInt(usize, size_line[0..semi], 16) catch break;
++        i = crlf + 2;
++        if (sz == 0) break;
++        if (i + sz > raw.len) break;
++        try out.appendSlice(a, raw[i .. i + sz]);
++        i += sz;
++        if (i + 2 <= raw.len and std.mem.eql(u8, raw[i .. i + 2], "\r\n")) i += 2;
++    }
++    return out.toOwnedSlice(a);
++}
++
+ fn sendJson(a: Allocator, fd: c_int, status: []const u8, body: []const u8) !void {
+     const hdr = try std.fmt.allocPrint(
+         a,
+-        "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
++        "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+         .{ status, body.len },
+     );
+     defer a.free(hdr);
+@@ -267,7 +366,7 @@ fn sendJson(a: Allocator, fd: c_int, status: []const u8, body: []const u8) !void
+ fn sendSseHeaders(fd: c_int) !void {
+     try writeAll(
+         fd,
+-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
++        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+     );
+ }
+ 
+@@ -291,25 +390,25 @@ fn appendJsonEscaped(a: Allocator, out: *std.ArrayList(u8), s: []const u8) !void
+     try out.append(a, '"');
+ }
+ 
++fn unixSecondsNow(io: std.Io) i64 {
++    return @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
++}
++
+ fn handleConn(shared: *SharedState, fd: c_int, rng: *std.Random.DefaultPrng, req_id: u64) !void {
+     const a = shared.a;
+-    const raw = try readHttpRequest(a, fd);
+-    defer a.free(raw);
+-    if (raw.len == 0) return;
++    var req = (try readHttpRequest(a, fd)) orelse return;
++    defer req.deinit(a);
+ 
+-    const line_end = std.mem.indexOf(u8, raw, "\r\n") orelse return;
+-    const req_line = raw[0..line_end];
+-    var parts = std.mem.splitScalar(u8, req_line, ' ');
+-    const method = parts.next() orelse return;
+-    const path_raw = parts.next() orelse return;
+-    const path = if (std.mem.indexOfScalar(u8, path_raw, '?')) |q| path_raw[0..q] else path_raw;
+-    const body_start = (std.mem.indexOf(u8, raw, "\r\n\r\n") orelse raw.len) + 4;
+-    const body = if (body_start <= raw.len) raw[body_start..] else "";
+-
+-    if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/health") or std.mem.eql(u8, path, "/healthz"))) {
++    if (std.mem.eql(u8, req.method, "OPTIONS")) {
++        return writeAll(
++            fd,
++            "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n",
++        );
++    }
++    if (std.mem.eql(u8, req.method, "GET") and (std.mem.eql(u8, req.path, "/health") or std.mem.eql(u8, req.path, "/healthz"))) {
+         return sendJson(a, fd, "200 OK", "{\"status\":\"ok\"}");
+     }
+-    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/metrics")) {
++    if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/metrics")) {
+         shared.stats_mu.lockUncancelable(shared.io);
+         const st = shared.mtp_stats;
+         const reqs = shared.total_requests;
+@@ -336,7 +435,7 @@ fn handleConn(shared: *SharedState, fd: c_int, rng: *std.Random.DefaultPrng, req
+         defer a.free(resp);
+         return sendJson(a, fd, "200 OK", resp);
+     }
+-    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/models")) {
++    if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, "/v1/models")) {
+         const resp = try std.fmt.allocPrint(
+             a,
+             "{{\"object\":\"list\",\"data\":[{{\"id\":\"{s}\",\"object\":\"model\",\"owned_by\":\"mistralai\",\"max_model_len\":{d}}}]}}",
+@@ -345,14 +444,14 @@ fn handleConn(shared: *SharedState, fd: c_int, rng: *std.Random.DefaultPrng, req
+         defer a.free(resp);
+         return sendJson(a, fd, "200 OK", resp);
+     }
+-    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/tokenize")) {
+-        return handleTokenize(a, fd, shared.tk, body);
++    if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/tokenize")) {
++        return handleTokenize(a, fd, shared.tk, req.body);
+     }
+-    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/completions")) {
+-        return handleCompletions(shared, fd, rng, req_id, body, false);
++    if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/v1/completions")) {
++        return handleCompletions(shared, fd, rng, req_id, req.body, false);
+     }
+-    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/chat/completions")) {
+-        return handleCompletions(shared, fd, rng, req_id, body, true);
++    if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/v1/chat/completions")) {
++        return handleCompletions(shared, fd, rng, req_id, req.body, true);
+     }
+     return sendJson(a, fd, "404 Not Found", "{\"error\":\"not found\"}");
+ }
+@@ -405,6 +504,182 @@ fn getJsonBool(o: std.json.ObjectMap, key: []const u8, default: bool) bool {
+     return if (v == .bool) v.bool else default;
+ }
+ 
++const ToolChoice = union(enum) {
++    auto,
++    none,
++    required,
++    named: []const u8,
++};
++
++fn parseToolChoice(o: std.json.ObjectMap) ToolChoice {
++    const v = o.get("tool_choice") orelse return .auto;
++    switch (v) {
++        .string => |s| {
++            if (std.mem.eql(u8, s, "none")) return .none;
++            if (std.mem.eql(u8, s, "required") or std.mem.eql(u8, s, "any")) return .required;
++            return .auto;
++        },
++        .object => |obj| {
++            if (obj.get("function")) |fv| {
++                if (fv == .object) {
++                    if (fv.object.get("name")) |nv| {
++                        if (nv == .string and nv.string.len > 0) return .{ .named = nv.string };
++                    }
++                }
++            }
++            return .auto;
++        },
++        else => return .auto,
++    }
++}
++
++/// Serializes OpenAI `tools` JSON array for Mistral Tekken v15 `[AVAILABLE_TOOLS]`,
++/// stripping OpenAI-specific `function.strict` (matching mistral_common) and optionally
++/// filtering to a single named function when `tool_choice` names one.
++fn serializeToolsJson(a: Allocator, tools_val: std.json.Value, filter_name: ?[]const u8) !?[]u8 {
++    if (tools_val != .array or tools_val.array.items.len == 0) return null;
++    var out: std.ArrayList(u8) = .empty;
++    errdefer out.deinit(a);
++    try out.append(a, '[');
++    var count: usize = 0;
++
++    for (tools_val.array.items) |item| {
++        if (item != .object) continue;
++        const fn_v = item.object.get("function") orelse continue;
++        if (fn_v != .object) continue;
++        const name_v = fn_v.object.get("name") orelse continue;
++        if (name_v != .string or name_v.string.len == 0) continue;
++        if (filter_name) |want| {
++            if (!std.mem.eql(u8, name_v.string, want)) continue;
++        }
++
++        if (count > 0) try out.append(a, ',');
++        count += 1;
++
++        try out.appendSlice(a, "{\"type\":\"function\",\"function\":{");
++        var first_f = true;
++        var it = fn_v.object.iterator();
++        while (it.next()) |entry| {
++            if (std.mem.eql(u8, entry.key_ptr.*, "strict")) continue;
++            if (!first_f) try out.append(a, ',');
++            first_f = false;
++            try appendJsonEscaped(a, &out, entry.key_ptr.*);
++            try out.append(a, ':');
++            const val_json = try std.json.Stringify.valueAlloc(a, entry.value_ptr.*, .{});
++            defer a.free(val_json);
++            try out.appendSlice(a, val_json);
++        }
++        try out.appendSlice(a, "}}");
++    }
++
++    if (count == 0) {
++        out.deinit(a);
++        return null;
++    }
++    try out.append(a, ']');
++    return try out.toOwnedSlice(a);
++}
++
++fn buildModelSettingsJson(a: Allocator, o: std.json.ObjectMap) !?[]u8 {
++    const re_val = o.get("reasoning_effort") orelse return null;
++    if (re_val != .string) return null;
++    const s = re_val.string;
++    if (std.mem.eql(u8, s, "low") or std.mem.eql(u8, s, "high") or std.mem.eql(u8, s, "max")) {
++        return try std.fmt.allocPrint(a, "{{\"reasoning_effort\":\"{s}\"}}", .{s});
++    }
++    return null;
++}
++
++const SseEmitter = struct {
++    a: Allocator,
++    fd: c_int,
++    req_id: u64,
++    created: i64,
++    model_name: []const u8,
++    is_chat: bool,
++    stream: bool,
++    sent_role: bool = false,
++
++    fn onEvent(self: *SseEmitter, ev: chat_mod.StreamEvent) !void {
++        if (!self.stream) return;
++        var chunk: std.ArrayList(u8) = .empty;
++        defer chunk.deinit(self.a);
++
++        if (!self.is_chat) {
++            const piece = switch (ev) {
++                .content => |s| s,
++                else => return,
++            };
++            const hdr = try std.fmt.allocPrint(
++                self.a,
++                "data: {{\"id\":\"cmpl-{d}\",\"object\":\"text_completion\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"text\":",
++                .{ self.req_id, self.created, self.model_name },
++            );
++            defer self.a.free(hdr);
++            try chunk.appendSlice(self.a, hdr);
++            try appendJsonEscaped(self.a, &chunk, piece);
++            try chunk.appendSlice(self.a, ",\"finish_reason\":null}]}\n\n");
++            try writeAll(self.fd, chunk.items);
++            return;
++        }
++
++        const hdr = try std.fmt.allocPrint(
++            self.a,
++            "data: {{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{",
++            .{ self.req_id, self.created, self.model_name },
++        );
++        defer self.a.free(hdr);
++        try chunk.appendSlice(self.a, hdr);
++
++        var need_comma = false;
++        if (!self.sent_role) {
++            try chunk.appendSlice(self.a, "\"role\":\"assistant\"");
++            self.sent_role = true;
++            need_comma = true;
++        }
++        switch (ev) {
++            .content => |s| {
++                if (need_comma) try chunk.append(self.a, ',');
++                try chunk.appendSlice(self.a, "\"content\":");
++                try appendJsonEscaped(self.a, &chunk, s);
++            },
++            .reasoning => |s| {
++                if (need_comma) try chunk.append(self.a, ',');
++                try chunk.appendSlice(self.a, "\"reasoning_content\":");
++                try appendJsonEscaped(self.a, &chunk, s);
++            },
++            .tool_call_start => |tc| {
++                if (need_comma) try chunk.append(self.a, ',');
++                const tprefix = try std.fmt.allocPrint(
++                    self.a,
++                    "\"tool_calls\":[{{\"index\":{d},\"id\":",
++                    .{tc.index},
++                );
++                defer self.a.free(tprefix);
++                try chunk.appendSlice(self.a, tprefix);
++                try appendJsonEscaped(self.a, &chunk, tc.id);
++                try chunk.appendSlice(self.a, ",\"type\":\"function\",\"function\":{\"name\":");
++                try appendJsonEscaped(self.a, &chunk, tc.name);
++                try chunk.appendSlice(self.a, ",\"arguments\":\"\"}}]");
++            },
++            .tool_call_args => |arg| {
++                if (need_comma) try chunk.append(self.a, ',');
++                const tprefix = try std.fmt.allocPrint(
++                    self.a,
++                    "\"tool_calls\":[{{\"index\":{d},\"function\":{{\"arguments\":",
++                    .{arg.index},
++                );
++                defer self.a.free(tprefix);
++                try chunk.appendSlice(self.a, tprefix);
++                try appendJsonEscaped(self.a, &chunk, arg.delta);
++                try chunk.appendSlice(self.a, "}}]");
++            },
++        }
++        try chunk.appendSlice(self.a, "},\"finish_reason\":null}]}\n\n");
++        try writeAll(self.fd, chunk.items);
++    }
++};
++
+ fn handleCompletions(
+     shared: *SharedState,
+     fd: c_int,
+@@ -417,6 +692,7 @@ fn handleCompletions(
+     const io = shared.io;
+     const eng = shared.eng;
+     const tk = shared.tk;
++    const created = unixSecondsNow(io);
+ 
+     const slot = shared.acquireSlotBlocking();
+     defer shared.releaseSlot(slot);
+@@ -439,10 +715,31 @@ fn handleCompletions(
+     var vis_row_map: ?[]i32 = null;
+     defer if (vis_row_map) |rm| a.free(rm);
+ 
++    var allow_tools = false;
+     var in_ids: []u32 = undefined;
+     if (is_chat) {
+         const msgs_val = o.get("messages") orelse return sendJson(a, fd, "400 Bad Request", "{\"error\":\"missing messages\"}");
+         if (msgs_val != .array) return sendJson(a, fd, "400 Bad Request", "{\"error\":\"messages must be array\"}");
++
++        const tool_choice = parseToolChoice(o);
++        var tools_json: ?[]u8 = null;
++        defer if (tools_json) |tj| a.free(tj);
++        if (o.get("tools")) |tv| {
++            switch (tool_choice) {
++                .none => {},
++                .auto, .required => {
++                    tools_json = try serializeToolsJson(a, tv, null);
++                },
++                .named => |want_name| {
++                    tools_json = try serializeToolsJson(a, tv, want_name);
++                },
++            }
++        }
++        allow_tools = (tools_json != null);
++
++        const model_settings_json = try buildModelSettingsJson(a, o);
++        defer if (model_settings_json) |ms| a.free(ms);
++
+         var b64_images: std.ArrayList([]const u8) = .empty;
+         defer b64_images.deinit(a);
+         for (msgs_val.array.items) |mv| {
+@@ -480,9 +777,18 @@ fn handleCompletions(
+         for (msgs_val.array.items) |mv| {
+             if (mv != .object) continue;
+             const role = if (mv.object.get("role")) |rv| (if (rv == .string) rv.string else "user") else "user";
++            var msg = chat_mod.Message{ .role = role };
++
++            if (mv.object.get("tool_call_id")) |idv| {
++                if (idv == .string) msg.tool_call_id = idv.string;
++            }
++            if (mv.object.get("reasoning_content") orelse mv.object.get("reasoning")) |rv| {
++                if (rv == .string) msg.reasoning_content = rv.string;
++            }
++
+             if (mv.object.get("content")) |cv| {
+                 if (cv == .string) {
+-                    try msgs.append(a, .{ .role = role, .content = cv.string });
++                    msg.content = cv.string;
+                 } else if (cv == .array) {
+                     var cparts: std.ArrayList(chat_mod.ContentPart) = .empty;
+                     for (cv.array.items) |part| {
+@@ -495,11 +801,69 @@ fn handleCompletions(
+                             img_cursor += 1;
+                         }
+                     }
+-                    try msgs.append(a, .{ .role = role, .parts = try cparts.toOwnedSlice(pa) });
++                    msg.parts = try cparts.toOwnedSlice(pa);
++                } else if (cv != .null) {
++                    msg.content = try std.json.Stringify.valueAlloc(pa, cv, .{});
++                }
++            }
++
++            if (mv.object.get("tool_calls")) |tcv| {
++                if (tcv == .array and tcv.array.items.len > 0) {
++                    var tcalls: std.ArrayList(chat_mod.ToolCall) = .empty;
++                    for (tcv.array.items) |item| {
++                        if (item != .object) continue;
++                        const cid = if (item.object.get("id")) |iv| (if (iv == .string) iv.string else "") else "";
++                        const fn_obj = if (item.object.get("function")) |fv| (if (fv == .object) fv.object else continue) else continue;
++                        const fname = if (fn_obj.get("name")) |nv| (if (nv == .string) nv.string else continue) else continue;
++                        var fargs: []const u8 = "{}";
++                        if (fn_obj.get("arguments")) |av| {
++                            if (av == .string) {
++                                fargs = av.string;
++                            } else if (av != .null) {
++                                fargs = try std.json.Stringify.valueAlloc(pa, av, .{});
++                            }
++                        }
++                        try tcalls.append(pa, .{ .id = cid, .name = fname, .arguments = fargs });
++                    }
++                    msg.tool_calls = try tcalls.toOwnedSlice(pa);
++                }
++            }
++
++            try msgs.append(a, msg);
++        }
++
++        // Enforce tool_choice="required" / named tool by appending a concise instruction when tools are active.
++        if (allow_tools) {
++            const tc_note: ?[]const u8 = switch (tool_choice) {
++                .required => "You must invoke at least one of the available tools to answer this request.",
++                .named => |nm| try std.fmt.allocPrint(pa, "You must invoke the tool `{s}` to answer this request.", .{nm}),
++                else => null,
++            };
++            if (tc_note) |note| {
++                // Prepend/insert as a system directive if the last message is user/tool and no assistant tool_call is pending.
++                var inserted = false;
++                for (msgs.items) |*m| {
++                    if (std.mem.eql(u8, m.role, "system") or std.mem.eql(u8, m.role, "developer")) {
++                        if (m.parts.len == 0) {
++                            m.content = if (m.content.len > 0)
++                                try std.fmt.allocPrint(pa, "{s}\n\n{s}", .{ m.content, note })
++                            else
++                                note;
++                            inserted = true;
++                            break;
++                        }
++                    }
++                }
++                if (!inserted) {
++                    try msgs.insert(a, 0, .{ .role = "system", .content = note });
+                 }
+             }
+         }
+-        in_ids = try chat_mod.formatMessages(a, tk, msgs.items);
++
++        in_ids = try chat_mod.formatMessagesWithOptions(a, tk, msgs.items, .{
++            .tools_json = tools_json,
++            .model_settings_json = model_settings_json,
++        });
+         if (vis_batch) |*vb| {
+             vis_row_map = try vision_mod.buildVisionRowMap(a, in_ids, chat_mod.Special.image, vb.totalRows());
+         }
+@@ -557,52 +921,24 @@ fn handleCompletions(
+ 
+     if (stream) try sendSseHeaders(fd);
+ 
+-    var gen_content: std.ArrayList(u8) = .empty;
+-    defer gen_content.deinit(a);
+-    var gen_reason: std.ArrayList(u8) = .empty;
+-    defer gen_reason.deinit(a);
+-    var in_think = false;
++    var parser = chat_mod.OutputParser.init(a, req_id, is_chat, allow_tools);
++    defer parser.deinit();
++    var emitter = SseEmitter{
++        .a = a,
++        .fd = fd,
++        .req_id = req_id,
++        .created = created,
++        .model_name = shared.model_name,
++        .is_chat = is_chat,
++        .stream = stream,
++    };
++
+     var comp_tokens: u32 = 0;
+     var finish_reason: []const u8 = "length";
+     var req_mtp_rounds: u64 = 0;
+     var req_mtp_prop: u64 = 0;
+     var req_mtp_acc: u64 = 0;
+ 
+-    const emitTok = struct {
+-        fn run(
+-            alloc: Allocator,
+-            sock: c_int,
+-            rid: u64,
+-            mname: []const u8,
+-            tk_ref: *const tekken.Tekken,
+-            is_c: bool,
+-            is_stream: bool,
+-            in_th: *bool,
+-            g_cont: *std.ArrayList(u8),
+-            g_reas: *std.ArrayList(u8),
+-            tok_id: u32,
+-        ) !void {
+-            if (is_c and tok_id == chat_mod.Special.think) {
+-                in_th.* = true;
+-                return;
+-            }
+-            if (is_c and tok_id == chat_mod.Special.think_end) {
+-                in_th.* = false;
+-                return;
+-            }
+-            const single = [_]u32{tok_id};
+-            const piece = try tk_ref.decode(&single, true);
+-            defer alloc.free(piece);
+-            if (is_stream) {
+-                try writeSseToken(alloc, sock, rid, mname, is_c, in_th.*, piece);
+-            } else if (in_th.*) {
+-                try g_reas.appendSlice(alloc, piece);
+-            } else {
+-                try g_cont.appendSlice(alloc, piece);
+-            }
+-        }
+-    }.run;
+-
+     var step: u32 = 0;
+     while (step < max_tokens and pos < eng.max_seq) {
+         const tok = next_tok;
+@@ -612,7 +948,7 @@ fn handleCompletions(
+         }
+         comp_tokens += 1;
+         step += 1;
+-        try emitTok(a, fd, req_id, shared.model_name, tk, is_chat, stream, &in_think, &gen_content, &gen_reason, tok);
++        try parser.feedToken(tk, tok, &emitter, SseEmitter.onEvent);
+         if (step >= max_tokens or pos >= eng.max_seq) break;
+ 
+         if (use_mtp and pos > 0 and pos + shared.mtp_depth + 1 < eng.max_seq and step + 1 < max_tokens) {
+@@ -660,10 +996,8 @@ fn handleCompletions(
+             req_mtp_prop += d_count;
+             req_mtp_acc += ver.accepted_drafts;
+ 
+-            // Advance pos by committed + accepted drafts (emitted_count = accepted_drafts + 1).
+             pos += @intCast(ver.accepted_drafts + 1);
+ 
+-            // Emit accepted draft tokens immediately (emitted[0..accepted_drafts]); keep emitted[accepted_drafts] as next_tok.
+             var hit_eos = false;
+             for (0..ver.accepted_drafts) |ei| {
+                 const et = ver.emitted[ei];
+@@ -675,7 +1009,7 @@ fn handleCompletions(
+                 if (step >= max_tokens) break;
+                 comp_tokens += 1;
+                 step += 1;
+-                try emitTok(a, fd, req_id, shared.model_name, tk, is_chat, stream, &in_think, &gen_content, &gen_reason, et);
++                try parser.feedToken(tk, et, &emitter, SseEmitter.onEvent);
+             }
+             if (hit_eos) break;
+             next_tok = ver.emitted[ver.accepted_drafts];
+@@ -687,21 +1021,27 @@ fn handleCompletions(
+         }
+     }
+ 
++    try parser.finish(&emitter, SseEmitter.onEvent);
++    if (is_chat and parser.hasToolCalls() and std.mem.eql(u8, finish_reason, "stop")) {
++        finish_reason = "tool_calls";
++    }
++
+     shared.recordStats(in_ids.len, comp_tokens, req_mtp_rounds, req_mtp_prop, req_mtp_acc);
+     if (req_mtp_rounds > 0) {
+         const rate = @as(f64, @floatFromInt(req_mtp_acc)) / @as(f64, @floatFromInt(req_mtp_prop));
+         const mean = @as(f64, @floatFromInt(req_mtp_acc)) / @as(f64, @floatFromInt(req_mtp_rounds));
+-        std.debug.print("Req #{d}: pt={d} ct={d} mtp_rounds={d} acc={d}/{d} ({d:.1}%, mean={d:.2})\n", .{
+-            req_id, in_ids.len, comp_tokens, req_mtp_rounds, req_mtp_acc, req_mtp_prop, rate * 100.0, mean,
++        std.debug.print("Req #{d}: pt={d} ct={d} tc={d} mtp_rounds={d} acc={d}/{d} ({d:.1}%, mean={d:.2})\n", .{
++            req_id, in_ids.len, comp_tokens, parser.tool_calls.items.len, req_mtp_rounds, req_mtp_acc, req_mtp_prop, rate * 100.0, mean,
+         });
+     }
+ 
+     if (stream) {
+         const obj_type = if (is_chat) "chat.completion.chunk" else "text_completion";
++        const id_prefix = if (is_chat) "chatcmpl" else "cmpl";
+         const done = try std.fmt.allocPrint(
+             a,
+-            "data: {{\"id\":\"cmpl-{d}\",\"object\":\"{s}\",\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n\ndata: [DONE]\n\n",
+-            .{ req_id, obj_type, shared.model_name, finish_reason, in_ids.len, comp_tokens, in_ids.len + comp_tokens },
++            "data: {{\"id\":\"{s}-{d}\",\"object\":\"{s}\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}\n\ndata: [DONE]\n\n",
++            .{ id_prefix, req_id, obj_type, created, shared.model_name, finish_reason, in_ids.len, comp_tokens, in_ids.len + comp_tokens },
+         );
+         defer a.free(done);
+         try writeAll(fd, done);
+@@ -711,53 +1051,47 @@ fn handleCompletions(
+     var resp: std.ArrayList(u8) = .empty;
+     defer resp.deinit(a);
+     if (is_chat) {
+-        const hdr = try std.fmt.allocPrint(a, "{{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion\",\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":", .{ req_id, shared.model_name });
++        const hdr = try std.fmt.allocPrint(
++            a,
++            "{{\"id\":\"chatcmpl-{d}\",\"object\":\"chat.completion\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":",
++            .{ req_id, created, shared.model_name },
++        );
+         defer a.free(hdr);
+         try resp.appendSlice(a, hdr);
+-        try appendJsonEscaped(a, &resp, gen_content.items);
+-        if (gen_reason.items.len > 0) {
++        if (parser.tool_calls.items.len > 0 and std.mem.trim(u8, parser.content.items, " \t\r\n").len == 0) {
++            try resp.appendSlice(a, "null");
++        } else {
++            try appendJsonEscaped(a, &resp, parser.content.items);
++        }
++        if (parser.reasoning.items.len > 0) {
+             try resp.appendSlice(a, ",\"reasoning_content\":");
+-            try appendJsonEscaped(a, &resp, gen_reason.items);
++            try appendJsonEscaped(a, &resp, parser.reasoning.items);
++        }
++        if (parser.tool_calls.items.len > 0) {
++            try resp.appendSlice(a, ",\"tool_calls\":[");
++            for (parser.tool_calls.items, 0..) |tc, ti| {
++                if (ti > 0) try resp.append(a, ',');
++                try resp.appendSlice(a, "{\"id\":");
++                try appendJsonEscaped(a, &resp, tc.id);
++                try resp.appendSlice(a, ",\"type\":\"function\",\"function\":{\"name\":");
++                try appendJsonEscaped(a, &resp, tc.name);
++                try resp.appendSlice(a, ",\"arguments\":");
++                try appendJsonEscaped(a, &resp, tc.arguments);
++                try resp.appendSlice(a, "}}");
++            }
++            try resp.append(a, ']');
+         }
+         const tail = try std.fmt.allocPrint(a, "}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}", .{ finish_reason, in_ids.len, comp_tokens, in_ids.len + comp_tokens });
+         defer a.free(tail);
+         try resp.appendSlice(a, tail);
+     } else {
+-        const hdr = try std.fmt.allocPrint(a, "{{\"id\":\"cmpl-{d}\",\"object\":\"text_completion\",\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"text\":", .{ req_id, shared.model_name });
++        const hdr = try std.fmt.allocPrint(a, "{{\"id\":\"cmpl-{d}\",\"object\":\"text_completion\",\"created\":{d},\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"text\":", .{ req_id, created, shared.model_name });
+         defer a.free(hdr);
+         try resp.appendSlice(a, hdr);
+-        try appendJsonEscaped(a, &resp, gen_content.items);
++        try appendJsonEscaped(a, &resp, parser.content.items);
+         const tail = try std.fmt.allocPrint(a, ",\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}", .{ finish_reason, in_ids.len, comp_tokens, in_ids.len + comp_tokens });
+         defer a.free(tail);
+         try resp.appendSlice(a, tail);
+     }
+     return sendJson(a, fd, "200 OK", resp.items);
+ }
+-
+-fn writeSseToken(a: Allocator, fd: c_int, req_id: u64, model_name: []const u8, is_chat: bool, in_think: bool, piece: []const u8) !void {
+-    var chunk: std.ArrayList(u8) = .empty;
+-    defer chunk.deinit(a);
+-    var idb: [24]u8 = undefined;
+-    const id_s = try std.fmt.bufPrint(&idb, "{d}", .{req_id});
+-    if (is_chat) {
+-        const field = if (in_think) "reasoning_content" else "content";
+-        try chunk.appendSlice(a, "data: {\"id\":\"cmpl-");
+-        try chunk.appendSlice(a, id_s);
+-        try chunk.appendSlice(a, "\",\"object\":\"chat.completion.chunk\",\"model\":\"");
+-        try chunk.appendSlice(a, model_name);
+-        try chunk.appendSlice(a, "\",\"choices\":[{\"index\":0,\"delta\":{\"");
+-        try chunk.appendSlice(a, field);
+-        try chunk.appendSlice(a, "\":");
+-        try appendJsonEscaped(a, &chunk, piece);
+-        try chunk.appendSlice(a, "},\"finish_reason\":null}]}\n\n");
+-    } else {
+-        try chunk.appendSlice(a, "data: {\"id\":\"cmpl-");
+-        try chunk.appendSlice(a, id_s);
+-        try chunk.appendSlice(a, "\",\"object\":\"text_completion\",\"model\":\"");
+-        try chunk.appendSlice(a, model_name);
+-        try chunk.appendSlice(a, "\",\"choices\":[{\"index\":0,\"text\":");
+-        try appendJsonEscaped(a, &chunk, piece);
+-        try chunk.appendSlice(a, ",\"finish_reason\":null}]}\n\n");
+-    }
+-    try writeAll(fd, chunk.items);
+-}
+-- 
+2.56.0
+

@@ -1,7 +1,7 @@
 # TensorFold `mistral5` Engine Patch Series
 
 Applies cleanly on top of `ashhart/TensorFold` commit `454e9fb76a06e76f90aaf66ec5c1cf4f38935535`
-to produce the pinned git tree `f993ae364469921679e802746ff906242cc668a1`.
+to produce the pinned git tree `cc1f3ae43dc41131eb3ac6bf045094e0e4d45f18`.
 
 ## Series contents
 
@@ -21,5 +21,10 @@ to produce the pinned git tree `f993ae364469921679e802746ff906242cc668a1`.
    grouped fused W1 / `SK=4` W2 MoE decode, batched prefill + batched `M=D+1` greedy/sampled
    MTP3 verify with `fillMtpCache`, 13-arg GDP rollback ABI fix, and named server CLI flags +
    `/metrics` MTP acceptance telemetry.
+5. `0005-mistral5-Tekken-v15-tool-calling-streaming-SSE-tool-.patch` — Correct Tekken v15
+   special token IDs (`[AVAILABLE_TOOLS]=5/6`, `[TOOL_RESULTS]=7/8`, `[TOOL_CALLS]=9`,
+   `[ARGS]=32`, `[CALL_ID]=33`, `[MODEL_SETTINGS]=36/37`), `InstructTokenizerV15` prompt
+   formatting, `OutputParser` with UTF-8 carry buffering and streaming/batch `[TOOL_CALLS]`/`[ARGS]`
+   extraction, `tool_choice` modes (`auto`/`required`/`none`/named), and chunked HTTP support.
 
 Both `recipes/rtx6000maxq-x1` and `recipes/gb10-x1` reference this directory via `patches -> ../../engine/patches` and `[engine.cuda].series = ["patches"]`.
